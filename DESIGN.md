@@ -1,6 +1,6 @@
 # agy2codex Architecture & Design
 
-`agy2codex` bridges two complementary strengths: **Google Antigravity (`agy` + Neon)** excels as a daily primary agent (communication, long-horizon tasks, creativity, and native **Swarm / Dynamic Workflow** orchestration), while **OpenAI Codex CLI (`gpt-6.3-astra`)** delivers more rigorous code implementation but lacks multi-agent orchestration.
+`agy2codex` bridges two complementary strengths: **Google Antigravity (`agy` + Neon)** excels as a daily primary agent (1M context, communication, long-horizon planning, creativity, plus peer-to-peer **Swarm**, code-defined **Dynamic Workflow**, and cross-model review gates), while **OpenAI Codex CLI (`gpt-6.3-astra`)** delivers tighter, more rigorous code implementation but only exposes hierarchical single-ecosystem `spawn_agent` trees rather than open multi-agent orchestration.
 
 `agy2codex` is a zero-dependency Python 3.9+ delegation harness and Antigravity Skill that lets `agy` (including Swarm workers and workflows) dispatch, resume, observe, and safely hand over Codex coding runs.
 

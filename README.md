@@ -8,15 +8,15 @@
 
 ## Why agy2codex? / 为什么做 agy2codex？
 
-1. **Neon is still the best daily driver / Neon 仍是最好的主力日常模型**
-   Strong communication, long-horizon task management, architecture planning, and creative exploration make Neon the ideal primary agent to talk to every day.
-   它在沟通理解、长程任务推进、架构规划与创意发散上依然最顺手，天然适合做直接和你协作的主 Agent。
-2. **Codex lacks multi-agent orchestration / Codex 缺少多 Agent 编排能力**
-   Codex CLI does not provide native multi-agent coordination primitives like Antigravity's **Swarm** and **Dynamic Workflow**.
-   Codex 自身缺少类似 Antigravity 的 **Swarm**、**Dynamic Workflow** 等原生多 Agent 协同编排能力。
+1. **Neon excels as a daily primary agent / Neon 极适合做主力日常 Agent**
+   With a unified 1M-token context window, fast throughput, strong communication, long-horizon planning, and creative exploration, Gemini 4 Neon in Antigravity is an ideal daily driver to talk to and plan with.
+   凭借 1M 统一大上下文、高吞吐速度，以及在沟通理解、长程任务推进、架构规划与创意发散上的综合优势，Antigravity 里的 Neon 非常顺手，天然适合做直接和你协作的主 Agent。
+2. **Codex lacks open, programmable multi-agent orchestration / Codex 缺少开放、可编程的高阶多 Agent 编排**
+   While Codex CLI includes built-in hierarchical `spawn_agent` / `collab` subagents, it lacks Antigravity's higher-order orchestration primitives: **peer-to-peer shared-board Swarms**, **code-defined Dynamic Workflows** (deterministic fan-out/pipeline/phase gates), and **cross-vendor model mixing** (e.g., Neon planning + Carbon review + Astra coding).
+   虽然 Codex CLI 已经内置了树状的 `spawn_agent` / `collab` 子代理，但它缺少 Antigravity 这种高阶编排能力：**共享公告板式的对等 Swarm 协作**、**代码级确定性的 Dynamic Workflow（可控 fan-out / 流水线 / 阶段门禁）**，以及**跨厂商模型混编交叉评审**。
 3. **`gpt-6.3-astra` is more rigorous at coding / `gpt-6.3-astra` 写代码更严谨**
-   When turning specs into production code, edge-case handling, and thorough verification, `gpt-6.3-astra` is tighter and more disciplined than Neon.
-   在代码实现的严谨度、边界收敛与测试把关上，`gpt-6.3-astra` 比 Neon 更稳更严密。
+   When turning specs into production code, handling tricky edge cases, complex migrations, and disciplined verification, `gpt-6.3-astra` is tighter and less verbose than Neon.
+   在将方案收敛为生产代码、处理复杂迁移与严密边界、以及克制少废话的测试验证上，`gpt-6.3-astra` 比 Neon 更稳更严谨。
 
 **Together:** Antigravity (`Neon` + Swarm/Workflow) owns communication, planning, multi-agent orchestration, and final verification; Codex (`gpt-6.3-astra`) runs as an asynchronous, inspectable, race-safe coding specialist behind it.
 
