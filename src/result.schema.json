@@ -1,0 +1,81 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "summary",
+    "files_changed",
+    "verification",
+    "question_for_parent",
+    "options",
+    "blocker_reason"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": [
+        "done",
+        "need_parent_input",
+        "blocked",
+        "failed"
+      ],
+      "description": "Outcome of this delegation round."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise factual summary of work completed, findings, or failure reason."
+    },
+    "files_changed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Relative paths of files created, modified, or deleted."
+    },
+    "verification": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "command",
+          "passed",
+          "output_excerpt"
+        ],
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "output_excerpt": {
+            "type": "string"
+          }
+        }
+      },
+      "description": "Deterministic verification commands executed and their outcomes."
+    },
+    "question_for_parent": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Concrete question addressed to the parent agent when status is need_parent_input; null otherwise."
+    },
+    "options": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Optional candidate choices when status is need_parent_input."
+    },
+    "blocker_reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Concise root cause when status is blocked or failed; null otherwise."
+    }
+  }
+}
