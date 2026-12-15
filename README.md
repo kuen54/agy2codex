@@ -1,12 +1,28 @@
 # agy2codex
 
-**Async cross-agent delegation harness & Antigravity Skill for orchestrating OpenAI Codex CLI from Google Antigravity (`agy`).**
+**Keep Google Antigravity (`agy` + Neon) as your primary daily agent & multi-agent orchestrator, and delegate rigorous coding to OpenAI Codex (`gpt-6.3-astra`).**
 
-面向 Google Antigravity（`agy`）与 OpenAI Codex CLI 的异步跨 Agent 委托调度器与 Skill，支持持久化会话、Chain-of-Command 多轮协作、仓库单写者锁、原子 `human_takeover` 人类接管，以及开放的 Delegation Manifest v1 协议（可与 [AGYMonitor](https://github.com/kuen54/AGYMonitor) 无缝联动）。
+把 **Google Antigravity（`agy` + Neon）** 当作你的日常主力 Agent 与多 Agent 编排中枢，把严谨的代码实现异步委托给 **OpenAI Codex CLI（默认 `gpt-6.3-astra`）**，并通过开放的 Delegation Manifest v1 协议与 [AGYMonitor](https://github.com/kuen54/AGYMonitor) 无缝联动观测。
 
 ---
 
-## Why agy2codex? / 为什么需要 agy2codex？
+## Why agy2codex? / 为什么做 agy2codex？
+
+1. **Neon is still the best daily driver / Neon 仍是最好的主力日常模型**
+   Strong communication, long-horizon task management, architecture planning, and creative exploration make Neon the ideal primary agent to talk to every day.
+   它在沟通理解、长程任务推进、架构规划与创意发散上依然最顺手，天然适合做直接和你协作的主 Agent。
+2. **Codex lacks multi-agent orchestration / Codex 缺少多 Agent 编排能力**
+   Codex CLI does not provide native multi-agent coordination primitives like Antigravity's **Swarm** and **Dynamic Workflow**.
+   Codex 自身缺少类似 Antigravity 的 **Swarm**、**Dynamic Workflow** 等原生多 Agent 协同编排能力。
+3. **`gpt-6.3-astra` is more rigorous at coding / `gpt-6.3-astra` 写代码更严谨**
+   When turning specs into production code, edge-case handling, and thorough verification, `gpt-6.3-astra` is tighter and more disciplined than Neon.
+   在代码实现的严谨度、边界收敛与测试把关上，`gpt-6.3-astra` 比 Neon 更稳更严密。
+
+**Together:** Antigravity (`Neon` + Swarm/Workflow) owns communication, planning, multi-agent orchestration, and final verification; Codex (`gpt-6.3-astra`) runs as an asynchronous, inspectable, race-safe coding specialist behind it.
+
+---
+
+## Key Capabilities / 核心特性
 
 - **Zero external dependencies / 零第三方依赖**: Pure Python 3.9+ stdlib CLI + detached supervisor.
 - **Persistent sessions, never ephemeral / 持久化会话**: Runs `codex exec` / `codex exec resume` without `--ephemeral` so every job can be resumed across rounds or taken over interactively via `codex resume --all --include-non-interactive <threadId>`.
