@@ -15,6 +15,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -23,12 +24,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 SCHEMA_VERSION = 1
 HARNESS_NAME = "agy2codex"
@@ -40,6 +42,7 @@ DEFAULT_APP_DATA_DIR = "~/.gemini/antigravity-cli"
 DEFAULT_CODEX_HOME = "~/.codex"
 DEFAULT_DELEGATE_MODEL = "gpt-6.3-astra"
 CONFIG_MODEL_SENTINELS = frozenset({"config", "inherit"})
+CONFIG_EFFORT_SENTINELS = frozenset({"config", "inherit"})
 DEFAULT_DELEGATE_SERVICE_TIER = "default"
 CONFIG_SERVICE_TIER_SENTINELS = frozenset({"config", "inherit"})
 SERVICE_TIER_ALIASES = {
@@ -52,7 +55,14 @@ SERVICE_TIER_ALIASES = {
     "none": "default",
 }
 SUPPORT_DIR = Path(__file__).resolve().parent
+if str(SUPPORT_DIR) not in sys.path:
+    sys.path.insert(0, str(SUPPORT_DIR))
+import app_server_backend  # noqa: E402
+
 RESULT_SCHEMA_SOURCE = SUPPORT_DIR / "result.schema.json"
+SUPPORTED_BACKENDS = ("exec", "app-server")
+DEFAULT_BACKEND = "app-server"
+LEGACY_MANIFEST_BACKEND = "exec"
 
 TERMINAL_STATES = frozenset(
     {"done", "need_parent_input", "blocked", "failed", "human_takeover", "cancelled"}
@@ -85,21 +95,28 @@ EXIT_CODE_BY_STATE = {
     "cancelled": 3,
 }
 
-PROTOCOL_FOOTER_START = """
+PROTOCOL_EXECUTION_DISCIPLINE = (
+    "- Batch independent file reads and searches into fewer calls, and cap verbose command output (expand only on demand).\n"
+    "- For builds/tests, set an adequate yield/timeout matching expected duration; if running asynchronously, do independent work while waiting instead of tight short poll loops, and always verify exit codes."
+)
+
+PROTOCOL_FOOTER_START = f"""
 ---
 DELEGATION CONTRACT (PARENT: AGY -> WORKER: CODEX):
 - You are executing a scoped task delegated by a parent orchestrator agent (`agy`).
 - NEVER ask the end user directly. If you need clarification, missing context, or a design decision, finish this turn with `status: "need_parent_input"` and put your concise question in `question_for_parent` (with concrete choices in `options`).
 - If you hit an unrecoverable external blocker, finish with `status: "blocked"` and set `blocker_reason`.
+{PROTOCOL_EXECUTION_DISCIPLINE}
 - Run the requested verification commands and record each in `verification`.
 - Your final response MUST strictly match the provided JSON output schema.
 """.strip()
 
-PROTOCOL_FOOTER_RESUME = """
+PROTOCOL_FOOTER_RESUME = f"""
 ---
 PARENT FOLLOW-UP CONTRACT:
 - Continue from the existing session using the parent's reply above.
 - If you still need parent input, return `status: "need_parent_input"` with `question_for_parent`.
+{PROTOCOL_EXECUTION_DISCIPLINE}
 - Your final response MUST strictly match the provided JSON output schema.
 """.strip()
 
@@ -166,6 +183,51 @@ def read_json_file(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+def read_text_file_safe(
+    path: Path,
+    *,
+    label: str = "File",
+    not_found_code: str = "file_not_found",
+) -> Tuple[Optional[str], Optional[Tuple[str, str]]]:
+    """Read a UTF-8 text file safely, returning (text, None) or (None, (code, message))."""
+    try:
+        if not path.is_file():
+            return None, (not_found_code, f"{label} does not exist: {path}")
+        return path.read_text(encoding="utf-8"), None
+    except UnicodeError as exc:
+        return None, (
+            "invalid_utf8",
+            f"{label} is not valid UTF-8 ({path}): {exc}",
+        )
+    except OSError as exc:
+        return None, (
+            "file_read_error",
+            f"Could not read {label.lower()} ({path}): {exc}",
+        )
+
+
+def _validate_finite_float(
+    flag_name: str,
+    raw_value: Any,
+    *,
+    min_value: float = 0.0,
+    allow_zero: bool = True,
+) -> float:
+    try:
+        val = float(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{flag_name} must be a finite number.") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{flag_name} must be a finite number (got {raw_value!r}).")
+    if allow_zero:
+        if val < min_value:
+            raise ValueError(f"{flag_name} must be >= {min_value:g}.")
+    else:
+        if val <= min_value:
+            raise ValueError(f"{flag_name} must be > {min_value:g}.")
+    return val
+
+
 def is_pid_alive(pid: Optional[int]) -> bool:
     if pid is None or not isinstance(pid, int) or pid <= 0:
         return False
@@ -181,6 +243,87 @@ def is_pid_alive(pid: Optional[int]) -> bool:
         return exc.errno == errno.EPERM
 
 
+PID_START_TIME_PREFIX = "utc-v1:"
+
+
+def _get_pid_start_time(pid: Optional[int]) -> Optional[str]:
+    """Return timezone-invariant process start fingerprint via `TZ=UTC LC_ALL=C ps -o lstart= -p <pid>`."""
+    if pid is None or not isinstance(pid, int) or pid <= 0:
+        return None
+    ps_env = dict(os.environ)
+    ps_env["TZ"] = "UTC"
+    ps_env["LC_ALL"] = "C"
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=ps_env,
+            timeout=1.5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip()
+    return f"{PID_START_TIME_PREFIX}{val}" if val else None
+
+
+PID_IDENTITY_SAME = "same"
+PID_IDENTITY_GONE_OR_REUSED = "gone_or_reused"
+PID_IDENTITY_UNKNOWN = "unknown"
+
+
+def _inspect_process_identity(
+    pid: Optional[int], expected_start_time: Optional[str] = None
+) -> str:
+    """Three-state process identity check: 'same' | 'gone_or_reused' | 'unknown'.
+
+    - 'gone_or_reused': PID is not alive, or versioned UTC start time differs from expected_start_time.
+    - 'same': PID is alive AND current versioned UTC start time matches expected_start_time.
+    - 'unknown': PID is alive, but expected_start_time is missing/empty/legacy-unversioned OR ps failed/timed out.
+      Callers MUST NOT signal an 'unknown' PID and MUST NOT treat it as stopped.
+    """
+    if pid is None or not isinstance(pid, int) or pid <= 0 or not is_pid_alive(pid):
+        return PID_IDENTITY_GONE_OR_REUSED
+    if not isinstance(expected_start_time, str):
+        return PID_IDENTITY_UNKNOWN
+    exp = expected_start_time.strip()
+    if not exp or not exp.startswith(PID_START_TIME_PREFIX) or len(exp) <= len(PID_START_TIME_PREFIX):
+        return PID_IDENTITY_UNKNOWN
+    current = _get_pid_start_time(pid)
+    if current is None:
+        # Re-check liveness in case the process exited between os.kill(0) and ps.
+        if not is_pid_alive(pid):
+            return PID_IDENTITY_GONE_OR_REUSED
+        return PID_IDENTITY_UNKNOWN
+    cur = current.strip()
+    if not cur.startswith(PID_START_TIME_PREFIX) or len(cur) <= len(PID_START_TIME_PREFIX):
+        return PID_IDENTITY_UNKNOWN
+    if cur == exp:
+        return PID_IDENTITY_SAME
+    return PID_IDENTITY_GONE_OR_REUSED
+
+
+def _is_pid_alive_or_unknown(
+    pid: Optional[int], expected_start_time: Optional[str] = None
+) -> bool:
+    """Return True unless the process is confirmed gone or its PID was reused."""
+    return _inspect_process_identity(pid, expected_start_time) != PID_IDENTITY_GONE_OR_REUSED
+
+
+def _is_unix_app_server(
+    backend: Optional[str], app_server_url: Optional[str]
+) -> bool:
+    return (
+        str(backend or LEGACY_MANIFEST_BACKEND) == "app-server"
+        and isinstance(app_server_url, str)
+        and app_server_url.strip().startswith("unix://")
+    )
+
+
 def terminate_pid_gracefully(
     pid: Optional[int],
     first_sig: int = signal.SIGINT,
@@ -189,13 +332,23 @@ def terminate_pid_gracefully(
     fallback_wait: float = 1.0,
     force_sig: Optional[int] = signal.SIGKILL,
     force_wait: float = 0.5,
+    expected_start_time: Optional[str] = None,
 ) -> bool:
     """Escalate signals gracefully: first_sig -> fallback_sig -> force_sig.
 
-    Returns True if process is dead (or already dead), False if still alive.
+    Uses 3-state `_inspect_process_identity` before every signal:
+      - 'gone_or_reused' -> return True without signaling
+      - 'unknown'        -> NEVER signal an unverified PID; return False
+      - 'same'           -> signal and wait until 'gone_or_reused'
+    Returns True ONLY when the target process is confirmed gone or PID reused.
     """
-    if not is_pid_alive(pid) or pid is None or pid == os.getpid():
+    if pid is None or pid == os.getpid():
         return True
+    identity = _inspect_process_identity(pid, expected_start_time)
+    if identity == PID_IDENTITY_GONE_OR_REUSED:
+        return True
+    if identity == PID_IDENTITY_UNKNOWN:
+        return False
 
     stages: List[Tuple[Optional[int], float]] = [
         (first_sig, wait_seconds),
@@ -205,22 +358,117 @@ def terminate_pid_gracefully(
     for sig, wait_s in stages:
         if sig is None:
             continue
-        if not is_pid_alive(pid):
+        identity = _inspect_process_identity(pid, expected_start_time)
+        if identity == PID_IDENTITY_GONE_OR_REUSED:
             return True
+        if identity == PID_IDENTITY_UNKNOWN:
+            return False
         try:
             os.kill(pid, sig)
         except ProcessLookupError:
             return True
         except OSError:
-            return not is_pid_alive(pid)
+            return (
+                _inspect_process_identity(pid, expected_start_time)
+                == PID_IDENTITY_GONE_OR_REUSED
+            )
 
         deadline = time.monotonic() + max(0.0, wait_s)
         while time.monotonic() < deadline:
-            if not is_pid_alive(pid):
+            cur_id = _inspect_process_identity(pid, expected_start_time)
+            if cur_id == PID_IDENTITY_GONE_OR_REUSED:
                 return True
+            if cur_id == PID_IDENTITY_UNKNOWN:
+                break
             time.sleep(0.05)
 
-    return not is_pid_alive(pid)
+    return (
+        _inspect_process_identity(pid, expected_start_time)
+        == PID_IDENTITY_GONE_OR_REUSED
+    )
+
+
+def _reap_unregistered_child_proc(
+    proc: Any,
+    *,
+    expected_start_time: Optional[str] = None,
+) -> bool:
+    """Terminate and wait/reap a freshly spawned child Popen before releasing its manifest lock.
+
+    Returns True only when the child process is confirmed exited/reaped.
+    """
+    if proc is None:
+        return True
+    poll_fn = getattr(proc, "poll", None)
+    wait_fn = getattr(proc, "wait", None)
+    if callable(poll_fn):
+        try:
+            if poll_fn() is not None:
+                return True
+        except Exception:
+            pass
+
+    c_pid = getattr(proc, "pid", None)
+    stopped = False
+    if isinstance(c_pid, int) and c_pid > 0:
+        try:
+            stopped = terminate_pid_gracefully(
+                c_pid,
+                first_sig=signal.SIGTERM,
+                wait_seconds=1.0,
+                fallback_sig=signal.SIGKILL,
+                fallback_wait=0.5,
+                expected_start_time=expected_start_time,
+            )
+        except Exception:
+            stopped = False
+
+    if callable(wait_fn):
+        try:
+            wait_fn(timeout=0.5)
+        except Exception:
+            pass
+
+    if callable(poll_fn):
+        try:
+            if poll_fn() is None:
+                term_fn = getattr(proc, "terminate", None)
+                if callable(term_fn):
+                    try:
+                        term_fn()
+                    except Exception:
+                        pass
+                if callable(wait_fn):
+                    try:
+                        wait_fn(timeout=1.0)
+                    except Exception:
+                        pass
+            if poll_fn() is None:
+                kill_fn = getattr(proc, "kill", None)
+                if callable(kill_fn):
+                    try:
+                        kill_fn()
+                    except Exception:
+                        pass
+                if callable(wait_fn):
+                    try:
+                        wait_fn(timeout=1.0)
+                    except Exception:
+                        pass
+            dead = poll_fn() is not None
+        except Exception:
+            dead = False
+    else:
+        dead = bool(stopped)
+
+    for stream_attr in ("stdin", "stdout", "stderr"):
+        stream_obj = getattr(proc, stream_attr, None)
+        if stream_obj is not None:
+            try:
+                stream_obj.close()
+            except Exception:
+                pass
+    return dead
 
 
 @contextmanager
@@ -259,6 +507,69 @@ def _get_env_with_fallback(primary: str, fallback: str) -> Optional[str]:
         if val is not None and val.strip():
             return val.strip()
     return None
+
+
+def resolve_backend(requested_backend: Optional[str] = None, *, strict: bool = True) -> str:
+    """Resolve and validate execution backend ('exec' | 'app-server')."""
+    if requested_backend is not None and requested_backend.strip():
+        raw = requested_backend.strip().lower()
+    else:
+        env_val = _get_env_with_fallback("AGY2CODEX_BACKEND", "DELEGATE_CODEX_BACKEND")
+        raw = env_val.lower() if env_val is not None else DEFAULT_BACKEND
+    if raw in SUPPORTED_BACKENDS:
+        return raw
+    if strict:
+        raise ValueError(
+            f"Unsupported backend '{raw}'. Valid values: {', '.join(SUPPORTED_BACKENDS)}."
+        )
+    return DEFAULT_BACKEND
+
+
+def validate_app_server_url(raw_url: Optional[str]) -> Optional[str]:
+    """Validate optional --app-server-url ('stdio://' or 'unix:///path/to/socket')."""
+    if raw_url is None or not raw_url.strip():
+        return None
+    cleaned = raw_url.strip()
+    if cleaned == "stdio://":
+        return "stdio://"
+    if cleaned.startswith("unix://"):
+        sock_part = cleaned[len("unix://") :].strip()
+        if not sock_part:
+            raise ValueError(
+                "Invalid --app-server-url: 'unix://' must include a socket path."
+            )
+        return cleaned
+    raise ValueError(
+        f"Unsupported --app-server-url '{cleaned}'. Expected 'stdio://' or 'unix:///path/to/socket'."
+    )
+
+
+def normalize_disabled_plugins(
+    raw_plugins: Optional[Sequence[str]], *, strict: bool = False
+) -> List[str]:
+    """Return deduplicated, stripped plugin IDs in order.
+
+    When `strict=True`, rejects blank/whitespace or non-string entries with ValueError.
+    """
+    if strict and raw_plugins is not None:
+        validated = app_server_backend.validate_disabled_plugin_ids(raw_plugins)
+        out: List[str] = []
+        seen = set()
+        for item in validated or ():
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+        return out
+    out = []
+    seen = set()
+    for item in raw_plugins or ():
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
 
 
 def get_delegations_dir(app_data_dir: Optional[str] = None) -> Path:
@@ -307,7 +618,8 @@ def job_dir_for(delegations_dir: Path, job_id: str) -> Path:
 
 
 def manifest_lock_path_for(delegations_dir: Path, job_id: str) -> Path:
-    return job_dir_for(delegations_dir, job_id) / "manifest.lock"
+    safe_id = validate_job_id(job_id)
+    return delegations_dir / "locks" / f"job-{safe_id}.flock"
 
 
 def repo_lock_paths(delegations_dir: Path, repo_root: str) -> Tuple[Path, Path]:
@@ -514,6 +826,32 @@ def _get_delegate_default_model_setting() -> Tuple[Optional[str], bool]:
     return DEFAULT_DELEGATE_MODEL, False
 
 
+def _get_delegate_default_effort_setting() -> Tuple[Optional[str], bool]:
+    """Return (raw_effort_spec_or_None_for_config_inherit, from_env)."""
+    cleaned = _get_env_with_fallback(
+        "AGY2CODEX_DEFAULT_EFFORT", "DELEGATE_CODEX_DEFAULT_EFFORT"
+    )
+    if cleaned is not None:
+        low = cleaned.lower()
+        if low in CONFIG_EFFORT_SENTINELS:
+            return None, True
+        return low, True
+    return None, False
+
+
+def _clamp_effort_for_model(
+    raw_effort: str,
+    supported_efforts: Sequence[str],
+    model_meta: Optional[Dict[str, Any]],
+) -> str:
+    if raw_effort in ("persistent", "ultra", "max", "xhigh"):
+        return supported_efforts[-1]
+    default_lvl = model_meta.get("defaultReasoningLevel") if model_meta else None
+    if isinstance(default_lvl, str) and default_lvl in supported_efforts:
+        return default_lvl
+    return supported_efforts[0]
+
+
 def _get_delegate_default_service_tier_setting() -> Tuple[Optional[str], bool]:
     """Return (raw_service_tier_spec_or_None_for_config_inherit, from_env)."""
     cleaned = _get_env_with_fallback(
@@ -598,7 +936,7 @@ def load_models_info(codex_home: Optional[Path] = None) -> Dict[str, Any]:
     home = codex_home or get_codex_home()
     config = parse_toml_top_level(home / "config.toml")
     codex_config_model = config.get("model") if isinstance(config.get("model"), str) else None
-    default_effort = (
+    codex_config_effort = (
         config.get("model_reasoning_effort")
         if isinstance(config.get("model_reasoning_effort"), str)
         else None
@@ -681,6 +1019,16 @@ def load_models_info(codex_home: Optional[Path] = None) -> Dict[str, Any]:
             strict=False,
         )
 
+    default_effort_spec, default_effort_from_env = _get_delegate_default_effort_setting()
+    if default_effort_spec is not None:
+        default_effort: Optional[str] = default_effort_spec
+        default_effort_source = "env"
+        default_effort_override: Optional[str] = default_effort_spec
+    else:
+        default_effort = codex_config_effort
+        default_effort_source = "config" if codex_config_effort is not None else "unset"
+        default_effort_override = None
+
     default_tier_spec, default_tier_from_env = _get_delegate_default_service_tier_setting()
     known_service_tiers = sorted(cache_service_tiers_set)
     if default_tier_spec is None:
@@ -695,9 +1043,16 @@ def load_models_info(codex_home: Optional[Path] = None) -> Dict[str, Any]:
     return {
         "codexHome": str(home),
         "codexBin": resolve_codex_bin(),
+        "defaultBackend": resolve_backend(None, strict=False),
+        "supportedBackends": list(SUPPORTED_BACKENDS),
         "defaultModel": default_model,
         "codexConfigModel": codex_config_model,
         "defaultEffort": default_effort,
+        "codexConfigEffort": codex_config_effort,
+        "defaultEffortSpec": default_effort_spec,
+        "defaultEffortFromEnv": default_effort_from_env,
+        "defaultEffortSource": default_effort_source,
+        "defaultEffortOverride": default_effort_override,
         "defaultServiceTier": default_service_tier,
         "codexConfigServiceTier": codex_config_service_tier,
         "defaultModelSpec": default_spec,
@@ -719,14 +1074,18 @@ def resolve_model_and_effort(
     clamp_effort_if_unsupported: bool = False,
     strict_model: bool = True,
 ) -> Dict[str, Any]:
-    """Resolve model & effort using agy2codex default model and config.toml effort inheritance.
+    """Resolve model & effort using agy2codex defaults, env overrides, and config.toml inheritance.
 
     Default model is DEFAULT_DELEGATE_MODEL ("gpt-6.3-astra"), overridable via
     AGY2CODEX_DEFAULT_MODEL (fallback: DELEGATE_CODEX_DEFAULT_MODEL; set to
     "config" or "inherit" to inherit ~/.codex/config.toml).
     Passing requested_model="config" or "inherit" also inherits ~/.codex/config.toml's model.
-    Reasoning effort inherits ~/.codex/config.toml when omitted and clamps gracefully if the
-    resolved non-inherited model does not support that level.
+
+    Reasoning effort resolution order:
+      explicit --effort > AGY2CODEX_DEFAULT_EFFORT (fallback: DELEGATE_CODEX_DEFAULT_EFFORT,
+      unless set to "config"/"inherit") > ~/.codex/config.toml model_reasoning_effort.
+    Explicit invalid effort raises ValueError; inherited (env or config.toml) or carried-over
+    unsupported effort clamps gracefully to a supported level.
 
     Returns dict with:
       - effectiveModel: str | None (for Manifest)
@@ -741,7 +1100,8 @@ def resolve_model_and_effort(
     codex_config_model: Optional[str] = info["codexConfigModel"]
     default_spec: Optional[str] = info["defaultModelSpec"]
     default_from_env: bool = bool(info["defaultModelFromEnv"])
-    default_effort: Optional[str] = info["defaultEffort"]
+    codex_config_effort: Optional[str] = info["codexConfigEffort"]
+    default_effort_spec: Optional[str] = info["defaultEffortSpec"]
     aliases: Dict[str, str] = info["aliases"]
     all_models: Dict[str, Dict[str, Any]] = info["allModels"]
     visible_models: List[Dict[str, Any]] = info["visibleModels"]
@@ -792,12 +1152,30 @@ def resolve_model_and_effort(
     )
 
     if req_effort is not None:
-        if supported_efforts and req_effort not in supported_efforts:
+        if req_effort in CONFIG_EFFORT_SENTINELS:
+            effective_effort = codex_config_effort
+            cli_effort = None
+            inherited_effort = True
+            if (
+                (not inherited_model or clamp_effort_if_unsupported)
+                and effective_effort
+                and supported_efforts
+                and effective_effort not in supported_efforts
+            ):
+                fallback_effort = _clamp_effort_for_model(
+                    effective_effort, supported_efforts, model_meta
+                )
+                adjusted_reason = (
+                    f"config default effort '{effective_effort}' unsupported by "
+                    f"'{effective_model}'; adjusted to '{fallback_effort}'"
+                )
+                effective_effort = fallback_effort
+                cli_effort = fallback_effort
+                inherited_effort = False
+        elif supported_efforts and req_effort not in supported_efforts:
             if clamp_effort_if_unsupported:
-                fallback_effort = (
-                    supported_efforts[-1]
-                    if req_effort in ("persistent", "ultra", "max", "xhigh")
-                    else (model_meta.get("defaultReasoningLevel") or supported_efforts[0])
+                fallback_effort = _clamp_effort_for_model(
+                    req_effort, supported_efforts, model_meta
                 )
                 adjusted_reason = (
                     f"carried-over effort '{req_effort}' unsupported by "
@@ -815,21 +1193,35 @@ def resolve_model_and_effort(
             effective_effort = req_effort
             cli_effort = req_effort
             inherited_effort = False
+    elif default_effort_spec is not None:
+        if supported_efforts and default_effort_spec not in supported_efforts:
+            fallback_effort = _clamp_effort_for_model(
+                default_effort_spec, supported_efforts, model_meta
+            )
+            adjusted_reason = (
+                f"env default effort '{default_effort_spec}' unsupported by "
+                f"'{effective_model}'; clamped to '{fallback_effort}'"
+            )
+            effective_effort = fallback_effort
+            cli_effort = fallback_effort
+            inherited_effort = False
+        else:
+            effective_effort = default_effort_spec
+            cli_effort = default_effort_spec
+            inherited_effort = False
     else:
-        effective_effort = default_effort
+        effective_effort = codex_config_effort
         inherited_effort = True
         # If the resolved non-inherited model (default or explicit) doesn't support config.toml's
         # default effort (e.g. config has 'ultra' while gpt-6-luna only supports up to 'max'), clamp cleanly.
         if (
-            not inherited_model
+            (not inherited_model or clamp_effort_if_unsupported)
             and effective_effort
             and supported_efforts
             and effective_effort not in supported_efforts
         ):
-            fallback_effort = (
-                supported_efforts[-1]
-                if effective_effort in ("persistent", "ultra", "max", "xhigh")
-                else (model_meta.get("defaultReasoningLevel") or supported_efforts[0])
+            fallback_effort = _clamp_effort_for_model(
+                effective_effort, supported_efforts, model_meta
             )
             adjusted_reason = (
                 f"config default effort '{effective_effort}' unsupported by "
@@ -934,7 +1326,7 @@ def resolve_service_tier(
 def run_git(repo_dir: str, args: Sequence[str], timeout: float = 10.0) -> Tuple[int, str]:
     try:
         proc = subprocess.run(
-            ["git", "-C", repo_dir, *args],
+            ["git", "--no-optional-locks", "-C", repo_dir, *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -984,25 +1376,293 @@ class RepoLockError(RuntimeError):
         )
 
 
+def generate_run_id(round_num: int) -> str:
+    return f"r{round_num}-{uuid.uuid4().hex[:10]}"
+
+
+def _manifest_matches_fence(
+    disk: Dict[str, Any],
+    job_id: str,
+    round_num: int,
+    expected_run_id: Optional[str],
+) -> bool:
+    if disk.get("jobId") != job_id:
+        return False
+    disk_round = disk.get("round")
+    if disk_round is not None and disk_round != round_num:
+        return False
+    if expected_run_id is not None and disk.get("runId") != expected_run_id:
+        return False
+    return True
+
+
+def _current_run_turn_id(
+    obj: Optional[Dict[str, Any]],
+    expected_run_id: Optional[str] = None,
+) -> Optional[str]:
+    """Return a turn ID ONLY when it belongs to the current runId (never a prior round's lastTurnId)."""
+    if not isinstance(obj, dict):
+        return None
+    obj_run_id = obj.get("runId")
+    if expected_run_id is not None and obj_run_id not in (None, expected_run_id):
+        return None
+    eff_run_id = expected_run_id if expected_run_id is not None else obj_run_id
+
+    active_tid = obj.get("activeTurnId")
+    if isinstance(active_tid, str) and active_tid.strip():
+        return active_tid.strip()
+
+    last_tid = obj.get("lastTurnId")
+    if isinstance(last_tid, str) and last_tid.strip():
+        last_run_id = obj.get("lastTurnRunId")
+        if isinstance(eff_run_id, str) and eff_run_id:
+            if last_run_id == eff_run_id:
+                return last_tid.strip()
+            return None
+        if eff_run_id is None and last_run_id is None:
+            return last_tid.strip()
+    return None
+
+
+def _has_pending_stop(manifest: Optional[Dict[str, Any]]) -> bool:
+    """Return True if an earlier cancel/takeover failed to confirm stoppage for the current runId."""
+    if not isinstance(manifest, dict):
+        return False
+    if not manifest.get("stopPending"):
+        return False
+    sp_run_id = manifest.get("stopPendingRunId")
+    cur_run_id = manifest.get("runId")
+    if cur_run_id is not None:
+        return sp_run_id == cur_run_id
+    return sp_run_id is None
+
+
+def _is_starting_launcher_alive(manifest: Dict[str, Any]) -> bool:
+    """Return True while state=='starting', supervisorPid is not set yet, and launcherPid is alive/unknown."""
+    if manifest.get("state") != "starting":
+        return False
+    if manifest.get("supervisorPid") is not None:
+        return False
+    lpid = manifest.get("launcherPid")
+    if lpid is None:
+        return False
+    return _is_pid_alive_or_unknown(lpid, manifest.get("launcherPidStartTime"))
+
+
+def _try_unlink_control_socket(
+    delegations_dir: Path,
+    job_id: str,
+    sock_path: Optional[str],
+    sock_stat: Any,
+    run_id: Optional[str] = None,
+) -> bool:
+    """Safely unlink an orphaned control socket verified by path, type, and (dev, ino)."""
+    if not isinstance(sock_path, str) or not sock_path.strip():
+        return False
+    if not isinstance(sock_stat, dict):
+        return False
+    dev = sock_stat.get("dev")
+    ino = sock_stat.get("ino")
+    if (
+        isinstance(dev, bool)
+        or isinstance(ino, bool)
+        or not isinstance(dev, int)
+        or not isinstance(ino, int)
+    ):
+        return False
+    try:
+        return app_server_backend.unlink_owned_socket(
+            sock_path,
+            dev,
+            ino,
+            job_dir=job_dir_for(delegations_dir, job_id),
+            job_id=job_id,
+            run_id=run_id,
+        )
+    except Exception:
+        return False
+
+
+def _is_manifest_process_alive(manifest: Dict[str, Any]) -> bool:
+    """Return True if manifest's supervisor, child, or starting launcher is alive or identity-unknown."""
+    if _is_starting_launcher_alive(manifest):
+        return True
+    sup_alive = _is_pid_alive_or_unknown(
+        manifest.get("supervisorPid"), manifest.get("supervisorPidStartTime")
+    )
+    child_alive = _is_pid_alive_or_unknown(
+        manifest.get("childPid"), manifest.get("childPidStartTime")
+    )
+    return bool(sup_alive or child_alive)
+
+
+def _is_unix_turn_still_active_or_unknown(
+    app_server_url: Optional[str],
+    thread_id: Optional[str],
+    turn_id: Optional[str] = None,
+    timeout: float = 3.0,
+    *,
+    pre_submit_turn_ids: Optional[Sequence[str]] = None,
+    submit_uncertain: bool = False,
+) -> bool:
+    """Return True if a remote unix:// turn cannot be confirmed terminal."""
+    if not isinstance(app_server_url, str) or not app_server_url.strip().startswith("unix://"):
+        return False
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        # Cannot probe without a thread ID; conservatively assume unknown/active if flagged unconfirmed
+        return True
+    probe = app_server_backend.probe_unix_turn_status(
+        app_server_url.strip(),
+        thread_id.strip(),
+        turn_id=turn_id.strip() if isinstance(turn_id, str) and turn_id.strip() else None,
+        timeout=timeout,
+        pre_submit_turn_ids=pre_submit_turn_ids,
+        submit_uncertain=bool(submit_uncertain),
+    )
+    return not (bool(probe.get("ok")) and probe.get("terminal") is True)
+
+
 def _is_lock_holder_alive(
     delegations_dir: Path, lock_data: Dict[str, Any]
 ) -> bool:
     blocking_job_id = lock_data.get("jobId")
+    lock_round = lock_data.get("round")
+    lock_run_id = lock_data.get("runId")
+    lock_backend = lock_data.get("backend")
+    lock_url = lock_data.get("appServerUrl")
+    lock_tid = lock_data.get("childThreadId")
+    lock_turn_id = _current_run_turn_id(lock_data, lock_run_id)
+    lock_remote_unconfirmed = lock_data.get("remoteTurnConfirmedTerminal") is False
+    lock_stop_pending = _has_pending_stop(lock_data)
+
+    manifest_same_run: Optional[Dict[str, Any]] = None
     if isinstance(blocking_job_id, str) and blocking_job_id:
         try:
             m = read_json_file(manifest_path_for(delegations_dir, blocking_job_id))
         except ValueError:
             m = None
-        if m is not None and m.get("state") in TERMINAL_STATES:
-            return False
         if m is not None:
-            for pid_key in ("supervisorPid", "childPid"):
-                if is_pid_alive(m.get(pid_key)):
+            same_run = True
+            if lock_round is not None and m.get("round") is not None and m.get("round") != lock_round:
+                same_run = False
+            if lock_run_id is not None and m.get("runId") is not None and m.get("runId") != lock_run_id:
+                same_run = False
+            if same_run:
+                manifest_same_run = m
+                if m.get("state") in TERMINAL_STATES:
+                    # If a local child process from this lock is still alive or identity-unknown,
+                    # treat the repo lock as still held until the writer is confirmed gone.
+                    if _is_pid_alive_or_unknown(
+                        lock_data.get("childPid"), lock_data.get("childPidStartTime")
+                    ) or _is_pid_alive_or_unknown(
+                        m.get("childPid"), m.get("childPidStartTime")
+                    ):
+                        return True
+                    stop_pending = _has_pending_stop(m) or lock_stop_pending
+                    if stop_pending and (
+                        _is_pid_alive_or_unknown(
+                            lock_data.get("supervisorPid"), lock_data.get("supervisorPidStartTime")
+                        )
+                        or _is_pid_alive_or_unknown(
+                            m.get("supervisorPid"), m.get("supervisorPidStartTime")
+                        )
+                    ):
+                        return True
+                    # For unix:// app-server jobs, if remote turn is not confirmed terminal
+                    # (or stopPending is set), probe the daemon before allowing lock reclamation.
+                    eff_backend = m.get("backend") or lock_backend
+                    eff_url = m.get("appServerUrl") or lock_url
+                    eff_unconfirmed = (
+                        m.get("remoteTurnConfirmedTerminal") is False
+                        or lock_remote_unconfirmed
+                        or stop_pending
+                    )
+                    if _is_unix_app_server(eff_backend, eff_url) and eff_unconfirmed:
+                        eff_tid = m.get("childThreadId") or lock_tid
+                        eff_turn = (
+                            _current_run_turn_id(m, lock_run_id)
+                            or lock_turn_id
+                        )
+                        eff_submit_uncertain = (
+                            (
+                                bool(m.get("remoteTurnSubmitUncertain"))
+                                if "remoteTurnSubmitUncertain" in m
+                                else bool(lock_data.get("remoteTurnSubmitUncertain"))
+                            )
+                            and eff_turn is None
+                        )
+                        eff_pre_ids = (
+                            m.get("preSubmitTurnIds")
+                            if isinstance(m.get("preSubmitTurnIds"), list)
+                            else lock_data.get("preSubmitTurnIds")
+                        )
+                        if _is_unix_turn_still_active_or_unknown(
+                            eff_url,
+                            eff_tid,
+                            eff_turn,
+                            pre_submit_turn_ids=eff_pre_ids,
+                            submit_uncertain=eff_submit_uncertain,
+                        ):
+                            return True
+                    return False
+                if _is_manifest_process_alive(m):
                     return True
 
-    for pid_key in ("supervisorPid", "childPid", "ownerPid"):
-        if is_pid_alive(lock_data.get(pid_key)):
+    for pid_key, start_key in (
+        ("supervisorPid", "supervisorPidStartTime"),
+        ("childPid", "childPidStartTime"),
+        ("ownerPid", "ownerPidStartTime"),
+        ("launcherPid", "launcherPidStartTime"),
+    ):
+        if _is_pid_alive_or_unknown(lock_data.get(pid_key), lock_data.get(start_key)):
             return True
+
+    # Even if supervisor/owner PIDs died or manifest disappeared, if lock tracks an
+    # unconfirmed unix:// remote turn, verify with daemon before declaring lock stale.
+    eff_backend = (
+        manifest_same_run.get("backend") if manifest_same_run is not None else lock_backend
+    )
+    eff_url = (
+        manifest_same_run.get("appServerUrl") if manifest_same_run is not None else lock_url
+    )
+    eff_unconfirmed = lock_remote_unconfirmed or lock_stop_pending or (
+        manifest_same_run is not None
+        and (
+            manifest_same_run.get("remoteTurnConfirmedTerminal") is False
+            or _has_pending_stop(manifest_same_run)
+        )
+    )
+    if _is_unix_app_server(eff_backend, eff_url) and eff_unconfirmed:
+        eff_tid = (
+            (manifest_same_run.get("childThreadId") if manifest_same_run else None)
+            or lock_tid
+        )
+        eff_turn = (
+            _current_run_turn_id(manifest_same_run, lock_run_id)
+            or lock_turn_id
+        )
+        eff_submit_uncertain = (
+            (
+                bool(manifest_same_run.get("remoteTurnSubmitUncertain"))
+                if (manifest_same_run is not None and "remoteTurnSubmitUncertain" in manifest_same_run)
+                else bool(lock_data.get("remoteTurnSubmitUncertain"))
+            )
+            and eff_turn is None
+        )
+        eff_pre_ids = (
+            manifest_same_run.get("preSubmitTurnIds")
+            if (manifest_same_run is not None and isinstance(manifest_same_run.get("preSubmitTurnIds"), list))
+            else lock_data.get("preSubmitTurnIds")
+        )
+        if _is_unix_turn_still_active_or_unknown(
+            eff_url,
+            eff_tid,
+            eff_turn,
+            pre_submit_turn_ids=eff_pre_ids,
+            submit_uncertain=eff_submit_uncertain,
+        ):
+            return True
+
     return False
 
 
@@ -1011,30 +1671,88 @@ def acquire_repo_lock(
     repo_root: str,
     job_id: str,
     owner_pid: Optional[int] = None,
+    round_num: Optional[int] = None,
+    run_id: Optional[str] = None,
+    *,
+    backend: Optional[str] = None,
+    app_server_url: Optional[str] = None,
+    child_thread_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     lock_path, flock_path = repo_lock_paths(delegations_dir, repo_root)
     recovered_stale_from: Optional[str] = None
+    eff_owner_pid = owner_pid if owner_pid is not None else os.getpid()
+    owner_start_time = _get_pid_start_time(eff_owner_pid)
 
     with file_flock(flock_path):
         if lock_path.exists():
             existing = read_json_file(lock_path) or {}
             existing_job = str(existing.get("jobId") or "unknown")
-            if existing_job != job_id and _is_lock_holder_alive(delegations_dir, existing):
+            same_job_different_run = (
+                existing_job == job_id
+                and run_id is not None
+                and existing.get("runId") is not None
+                and existing.get("runId") != run_id
+            )
+            if (existing_job != job_id or same_job_different_run) and _is_lock_holder_alive(
+                delegations_dir, existing
+            ):
                 raise RepoLockError(existing_job, repo_root, existing)
             if existing_job != job_id:
                 recovered_stale_from = existing_job
 
         payload: Dict[str, Any] = {
             "jobId": job_id,
+            "round": round_num,
+            "runId": run_id,
             "repoRoot": os.path.realpath(repo_root),
-            "ownerPid": owner_pid if owner_pid is not None else os.getpid(),
+            "backend": backend,
+            "appServerUrl": app_server_url,
+            "childThreadId": child_thread_id,
+            "activeTurnId": None,
+            "lastTurnId": None,
+            "lastTurnRunId": None,
+            "remoteTurnConfirmedTerminal": None,
+            "remoteTurnSubmitUncertain": False,
+            "preSubmitTurnIds": None,
+            "stopPending": False,
+            "stopPendingRunId": None,
+            "ownerPid": eff_owner_pid,
+            "ownerPidStartTime": owner_start_time,
+            "launcherPid": eff_owner_pid,
+            "launcherPidStartTime": owner_start_time,
             "supervisorPid": None,
+            "supervisorPidStartTime": None,
             "childPid": None,
+            "childPidStartTime": None,
             "acquiredAt": now_iso(),
             "recoveredStaleFrom": recovered_stale_from,
         }
         atomic_write_json(lock_path, payload)
         return payload
+
+
+def _verify_repo_lock_owned(
+    delegations_dir: Path,
+    repo_root: str,
+    job_id: str,
+    expected_round: Optional[int] = None,
+    expected_run_id: Optional[str] = None,
+) -> bool:
+    """Check under flock whether repo lock is currently owned by (job_id, expected_round, expected_run_id)."""
+    lock_path, flock_path = repo_lock_paths(delegations_dir, repo_root)
+    with file_flock(flock_path):
+        existing = read_json_file(lock_path)
+        if not existing or existing.get("jobId") != job_id:
+            return False
+        if (
+            expected_round is not None
+            and existing.get("round") is not None
+            and existing.get("round") != expected_round
+        ):
+            return False
+        if expected_run_id is not None and existing.get("runId") != expected_run_id:
+            return False
+        return True
 
 
 def update_repo_lock_pids(
@@ -1043,28 +1761,116 @@ def update_repo_lock_pids(
     job_id: str,
     supervisor_pid: Optional[int] = None,
     child_pid: Optional[int] = None,
-) -> None:
+    expected_round: Optional[int] = None,
+    expected_run_id: Optional[str] = None,
+    *,
+    supervisor_pid_start_time: Optional[str] = None,
+    child_pid_start_time: Optional[str] = None,
+    backend: Optional[str] = None,
+    app_server_url: Optional[str] = None,
+    child_thread_id: Optional[str] = None,
+    active_turn_id: Optional[str] = None,
+    last_turn_id: Optional[str] = None,
+    last_turn_run_id: Optional[str] = None,
+    clear_turn_ids: bool = False,
+    remote_turn_confirmed_terminal: Optional[bool] = None,
+    remote_turn_submit_uncertain: Optional[bool] = None,
+    pre_submit_turn_ids: Optional[Sequence[str]] = None,
+    stop_pending: Optional[bool] = None,
+    stop_pending_run_id: Optional[str] = None,
+) -> bool:
+    """Atomically update repo lock metadata if still owned by (job_id, expected_round, expected_run_id).
+
+    Returns True if lock ownership matched and was updated, False otherwise.
+    """
     lock_path, flock_path = repo_lock_paths(delegations_dir, repo_root)
     with file_flock(flock_path):
         existing = read_json_file(lock_path)
         if not existing or existing.get("jobId") != job_id:
-            return
+            return False
+        if (
+            expected_round is not None
+            and existing.get("round") is not None
+            and existing.get("round") != expected_round
+        ):
+            return False
+        if expected_run_id is not None and existing.get("runId") != expected_run_id:
+            return False
         if supervisor_pid is not None:
+            sup_st = (
+                supervisor_pid_start_time
+                if supervisor_pid_start_time is not None
+                else _get_pid_start_time(supervisor_pid)
+            )
             existing["supervisorPid"] = supervisor_pid
+            existing["supervisorPidStartTime"] = sup_st
             existing["ownerPid"] = supervisor_pid
+            existing["ownerPidStartTime"] = sup_st
         if child_pid is not None:
+            child_st = (
+                child_pid_start_time
+                if child_pid_start_time is not None
+                else _get_pid_start_time(child_pid)
+            )
             existing["childPid"] = child_pid
+            existing["childPidStartTime"] = child_st
+        if backend is not None:
+            existing["backend"] = backend
+        if app_server_url is not None:
+            existing["appServerUrl"] = app_server_url
+        if child_thread_id is not None:
+            existing["childThreadId"] = child_thread_id
+        if clear_turn_ids:
+            existing["activeTurnId"] = None
+            existing["lastTurnId"] = None
+            existing["lastTurnRunId"] = None
+            existing["preSubmitTurnIds"] = None
+        if active_turn_id is not None:
+            existing["activeTurnId"] = active_turn_id
+        if last_turn_id is not None:
+            existing["lastTurnId"] = last_turn_id
+            existing["lastTurnRunId"] = (
+                last_turn_run_id if last_turn_run_id is not None else existing.get("runId")
+            )
+        elif last_turn_run_id is not None:
+            existing["lastTurnRunId"] = last_turn_run_id
+        if remote_turn_confirmed_terminal is not None:
+            existing["remoteTurnConfirmedTerminal"] = remote_turn_confirmed_terminal
+        if remote_turn_submit_uncertain is not None:
+            existing["remoteTurnSubmitUncertain"] = bool(remote_turn_submit_uncertain)
+        if pre_submit_turn_ids is not None:
+            existing["preSubmitTurnIds"] = list(pre_submit_turn_ids)
+        if stop_pending is not None:
+            existing["stopPending"] = bool(stop_pending)
+            existing["stopPendingRunId"] = (
+                stop_pending_run_id if stop_pending else None
+            )
         existing["updatedAt"] = now_iso()
         atomic_write_json(lock_path, existing)
+        return True
 
 
-def release_repo_lock(delegations_dir: Path, repo_root: str, job_id: str) -> bool:
+def release_repo_lock(
+    delegations_dir: Path,
+    repo_root: str,
+    job_id: str,
+    expected_round: Optional[int] = None,
+    expected_run_id: Optional[str] = None,
+) -> bool:
     lock_path, flock_path = repo_lock_paths(delegations_dir, repo_root)
     with file_flock(flock_path):
         existing = read_json_file(lock_path)
         if not existing:
             return False
         if existing.get("jobId") != job_id:
+            return False
+        if (
+            expected_round is not None
+            and existing.get("round") is not None
+            and existing.get("round") != expected_round
+        ):
+            return False
+        if expected_run_id is not None and existing.get("runId") != expected_run_id:
             return False
         try:
             lock_path.unlink()
@@ -1082,6 +1888,17 @@ def build_takeover_command(thread_id: Optional[str]) -> Optional[str]:
     if not thread_id:
         return None
     return f"codex resume --all --include-non-interactive {thread_id}"
+
+
+def read_manifest_locked(
+    delegations_dir: Path,
+    job_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Read a job manifest under its per-job flock."""
+    mpath = manifest_path_for(delegations_dir, job_id)
+    lpath = manifest_lock_path_for(delegations_dir, job_id)
+    with file_flock(lpath):
+        return read_json_file(mpath)
 
 
 def update_manifest_locked(
@@ -1115,8 +1932,7 @@ def reconcile_manifest_liveness(
         return current
 
     sup_pid = current.get("supervisorPid")
-    child_pid = current.get("childPid")
-    if is_pid_alive(sup_pid) or is_pid_alive(child_pid):
+    if _is_manifest_process_alive(current):
         return current
 
     # Give a brand-new or resuming 'starting' job without supervisorPid a tiny grace window
@@ -1125,29 +1941,131 @@ def reconcile_manifest_liveness(
         if ref_dt and (now_utc() - ref_dt).total_seconds() < startup_grace_seconds:
             return current
 
+    # Snapshot exact round/run/turn identity BEFORE any unlocked remote probe so a stale
+    # probe result can NEVER overwrite or release a newer round's manifest/lock.
+    orig_round = current.get("round")
+    orig_run_id = current.get("runId")
+    orig_thread_id = current.get("childThreadId")
+    orig_turn_id = _current_run_turn_id(current, orig_run_id)
+    orig_submit_uncertain = bool(current.get("remoteTurnSubmitUncertain")) and orig_turn_id is None
+    orig_pre_submit_turn_ids = (
+        list(current["preSubmitTurnIds"])
+        if isinstance(current.get("preSubmitTurnIds"), list)
+        else None
+    )
+    orig_is_worktree = bool(current.get("isWorktree"))
+    orig_repo_root = current.get("repoRoot")
+
+    is_unix = _is_unix_app_server(current.get("backend"), current.get("appServerUrl"))
+    remote_confirmed_terminal = True
+    if is_unix:
+        if orig_thread_id or current.get("remoteTurnConfirmedTerminal") is False or orig_submit_uncertain:
+            remote_confirmed_terminal = not _is_unix_turn_still_active_or_unknown(
+                current.get("appServerUrl"),
+                orig_thread_id,
+                orig_turn_id,
+                pre_submit_turn_ids=orig_pre_submit_turn_ids,
+                submit_uncertain=orig_submit_uncertain,
+            )
+
+    committed_failure = False
+    sock_to_unlink: Optional[Tuple[Optional[str], Any, Optional[str]]] = None
+
     def _mark_crashed(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal committed_failure, sock_to_unlink
+        if disk.get("round") != orig_round:
+            return None
+        if disk.get("runId") != orig_run_id:
+            return None
         if disk.get("state") not in ACTIVE_STATES:
             return None
-        if is_pid_alive(disk.get("supervisorPid")) or is_pid_alive(disk.get("childPid")):
+        if _is_manifest_process_alive(disk):
             return None
         if disk.get("state") == "starting" and disk.get("supervisorPid") is None:
             disk_ref = parse_iso(disk.get("lastEventAt")) or parse_iso(disk.get("startedAt"))
             if disk_ref and (now_utc() - disk_ref).total_seconds() < startup_grace_seconds:
                 return None
+        if is_unix:
+            if disk.get("childThreadId") != orig_thread_id:
+                return None
+            if _current_run_turn_id(disk, orig_run_id) != orig_turn_id:
+                return None
+            if (bool(disk.get("remoteTurnSubmitUncertain")) and orig_turn_id is None) != orig_submit_uncertain:
+                return None
+
+        if disk.get("controlSocketPath") and disk.get("controlSocketStat"):
+            sock_to_unlink = (
+                str(disk["controlSocketPath"]),
+                disk["controlSocketStat"],
+                orig_run_id,
+            )
+
         disk["state"] = "failed"
+        disk["phase"] = None
+        disk["committedResultRunId"] = None
+        if is_unix:
+            disk["remoteTurnConfirmedTerminal"] = remote_confirmed_terminal
+            disk["remoteTurnSubmitUncertain"] = (
+                False if remote_confirmed_terminal else orig_submit_uncertain
+            )
+            if remote_confirmed_terminal and "activeTurnId" in disk:
+                disk["activeTurnId"] = None
+        else:
+            if "activeTurnId" in disk:
+                disk["activeTurnId"] = None
+        if "controlSocketPath" in disk:
+            disk["controlSocketPath"] = None
+        if "controlSocketStat" in disk:
+            disk["controlSocketStat"] = None
         disk["endedAt"] = now_iso()
         disk["lastEventAt"] = disk["endedAt"]
         if not disk.get("errorSummary"):
-            disk["errorSummary"] = (
-                "Supervisor and child Codex process are no longer running"
-            )
+            if is_unix and not remote_confirmed_terminal:
+                disk["errorSummary"] = (
+                    "Supervisor exited while remote unix:// app-server turn could not be confirmed stopped"
+                )
+            else:
+                disk["errorSummary"] = (
+                    "Supervisor and child Codex process are no longer running"
+                )
+        committed_failure = True
         return disk
 
     updated = update_manifest_locked(delegations_dir, job_id, _mark_crashed)
-    if updated and updated.get("state") == "failed" and not updated.get("isWorktree"):
-        repo_root = updated.get("repoRoot")
-        if isinstance(repo_root, str) and repo_root:
-            release_repo_lock(delegations_dir, repo_root, job_id)
+    if committed_failure:
+        if sock_to_unlink is not None:
+            _try_unlink_control_socket(
+                delegations_dir,
+                job_id,
+                sock_to_unlink[0],
+                sock_to_unlink[1],
+                run_id=sock_to_unlink[2],
+            )
+        if not orig_is_worktree and isinstance(orig_repo_root, str) and orig_repo_root:
+            if not (is_unix and not remote_confirmed_terminal):
+                release_repo_lock(
+                    delegations_dir,
+                    orig_repo_root,
+                    job_id,
+                    expected_round=orig_round,
+                    expected_run_id=orig_run_id,
+                )
+            else:
+                update_repo_lock_pids(
+                    delegations_dir,
+                    orig_repo_root,
+                    job_id,
+                    expected_round=orig_round,
+                    expected_run_id=orig_run_id,
+                    child_thread_id=orig_thread_id,
+                    active_turn_id=orig_turn_id,
+                    last_turn_id=orig_turn_id,
+                    last_turn_run_id=(orig_run_id if orig_turn_id else None),
+                    clear_turn_ids=(orig_turn_id is None),
+                    remote_turn_confirmed_terminal=False,
+                    remote_turn_submit_uncertain=orig_submit_uncertain,
+                    pre_submit_turn_ids=orig_pre_submit_turn_ids,
+                )
     return updated
 
 
@@ -1275,7 +2193,9 @@ def sync_session_workdir(
     manifest: Dict[str, Any],
     allow_full_scan: bool = True,
 ) -> Dict[str, Any]:
-    """Ensure manifest.workDir reflects Codex's actual rollout cwd (e.g. managed worktree)."""
+    """Ensure manifest.workDir reflects Codex's actual rollout cwd (never overrides managedWorktree)."""
+    if manifest.get("managedWorktree"):
+        return manifest
     tid = manifest.get("childThreadId")
     if not isinstance(tid, str) or not tid.strip():
         return manifest
@@ -1286,7 +2206,9 @@ def sync_session_workdir(
     if isinstance(current_wd, str) and os.path.realpath(current_wd) == discovered:
         return manifest
 
-    def _set_wd(disk: Dict[str, Any]) -> Dict[str, Any]:
+    def _set_wd(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if disk.get("managedWorktree"):
+            return None
         disk["workDir"] = discovered
         return disk
 
@@ -1387,26 +2309,75 @@ def extract_error_from_event(event: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+REQUIRED_RESULT_KEYS = frozenset(
+    {
+        "status",
+        "summary",
+        "files_changed",
+        "verification",
+        "question_for_parent",
+        "options",
+        "blocker_reason",
+    }
+)
+REQUIRED_VERIFICATION_KEYS = frozenset({"command", "passed", "output_excerpt"})
+
+
 def validate_result_payload(data: Any) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
     if not isinstance(data, dict):
         return False, None, "Result is not a JSON object"
-    status = data.get("status")
-    if status not in VALID_RESULT_STATUSES:
+
+    keys = set(data.keys())
+    missing = sorted(REQUIRED_RESULT_KEYS - keys)
+    if missing:
+        return False, None, f"Missing required result keys: {', '.join(missing)}"
+    extra = sorted(keys - REQUIRED_RESULT_KEYS)
+    if extra:
+        return False, None, f"Unexpected extra result keys: {', '.join(extra)}"
+
+    status = data["status"]
+    if not isinstance(status, str) or status not in VALID_RESULT_STATUSES:
         return False, None, f"Invalid status '{status}'; expected one of {sorted(VALID_RESULT_STATUSES)}"
-    if not isinstance(data.get("summary"), str):
+
+    if not isinstance(data["summary"], str):
         return False, None, "Missing or non-string 'summary'"
-    if not isinstance(data.get("files_changed"), list):
-        return False, None, "Missing or non-list 'files_changed'"
-    if not isinstance(data.get("verification"), list):
+
+    files_changed = data["files_changed"]
+    if not isinstance(files_changed, list) or not all(isinstance(x, str) for x in files_changed):
+        return False, None, "'files_changed' must be a list of strings"
+
+    verification = data["verification"]
+    if not isinstance(verification, list):
         return False, None, "Missing or non-list 'verification'"
-    q = data.get("question_for_parent")
+    for idx, item in enumerate(verification):
+        if not isinstance(item, dict):
+            return False, None, f"'verification[{idx}]' must be an object"
+        vkeys = set(item.keys())
+        vmissing = sorted(REQUIRED_VERIFICATION_KEYS - vkeys)
+        if vmissing:
+            return False, None, f"'verification[{idx}]' missing required keys: {', '.join(vmissing)}"
+        vextra = sorted(vkeys - REQUIRED_VERIFICATION_KEYS)
+        if vextra:
+            return False, None, f"'verification[{idx}]' has unexpected extra keys: {', '.join(vextra)}"
+        if not isinstance(item["command"], str):
+            return False, None, f"'verification[{idx}].command' must be a string"
+        if not isinstance(item["passed"], bool):
+            return False, None, f"'verification[{idx}].passed' must be a boolean"
+        if not isinstance(item["output_excerpt"], str):
+            return False, None, f"'verification[{idx}].output_excerpt' must be a string"
+
+    q = data["question_for_parent"]
     if q is not None and not isinstance(q, str):
         return False, None, "'question_for_parent' must be string or null"
-    if not isinstance(data.get("options"), list):
-        return False, None, "Missing or non-list 'options'"
-    b = data.get("blocker_reason")
+
+    options = data["options"]
+    if not isinstance(options, list) or not all(isinstance(x, str) for x in options):
+        return False, None, "'options' must be a list of strings"
+
+    b = data["blocker_reason"]
     if b is not None and not isinstance(b, str):
         return False, None, "'blocker_reason' must be string or null"
+
     return True, data, None
 
 
@@ -1554,16 +2525,995 @@ def _read_tail_error(stderr_path: Path) -> Optional[str]:
     return _truncate(target, 240) if target else None
 
 
+def _run_app_server_supervisor(
+    delegations_dir: Path,
+    job_id: str,
+    round_num: int,
+    cmd_spec: Dict[str, Any],
+    expected_run_id: Optional[str] = None,
+) -> int:
+    job_dir = job_dir_for(delegations_dir, job_id)
+    work_dir: str = str(cmd_spec.get("workDir") or cmd_spec["cwd"])
+    prompt_file = Path(cmd_spec["promptFile"])
+    result_file = Path(cmd_spec["resultFile"])
+    latest_result_file = job_dir / "result.json"
+    events_file = Path(cmd_spec["eventsFile"])
+    master_events_file = job_dir / "events.jsonl"
+    stream_file = Path(cmd_spec.get("streamFile") or (job_dir / "stream.jsonl"))
+    stderr_file = Path(cmd_spec["stderrFile"])
+    schema_file = (
+        Path(cmd_spec["schemaFile"])
+        if cmd_spec.get("schemaFile")
+        else (job_dir / "result.schema.json")
+    )
+    timings_file = Path(
+        cmd_spec.get("timingsFile") or (job_dir / f"round-{round_num}-timings.json")
+    )
+    repo_root: str = cmd_spec["repoRoot"]
+    is_worktree: bool = bool(cmd_spec.get("isWorktree"))
+    managed_worktree: bool = bool(cmd_spec.get("managedWorktree"))
+    run_id: Optional[str] = (
+        expected_run_id if expected_run_id is not None else cmd_spec.get("runId")
+    )
+    codex_bin: Optional[str] = cmd_spec.get("codexBin") or resolve_codex_bin()
+    listen_url: str = str(cmd_spec.get("appServerUrl") or "stdio://")
+    is_unix_transport = listen_url.startswith("unix://")
+    raw_disabled = cmd_spec.get("disabledPluginIds")
+    disabled_plugins: Optional[List[str]]
+    if raw_disabled is None:
+        disabled_plugins = None
+    elif isinstance(raw_disabled, list):
+        disabled_plugins = normalize_disabled_plugins(raw_disabled, strict=True)
+    else:
+        disabled_plugins = None
+    model_arg: Optional[str] = cmd_spec.get("model")
+    effort_arg: Optional[str] = cmd_spec.get("effort")
+    service_tier_arg: Optional[str] = cmd_spec.get("serviceTier")
+    mode: str = str(cmd_spec.get("mode") or "yolo")
+    images: Tuple[str, ...] = tuple(
+        str(x) for x in (cmd_spec.get("images") or ()) if isinstance(x, str) and x
+    )
+    resume_thread_id: Optional[str] = cmd_spec.get("resumeThreadId") or None
+
+    sigterm_received = threading.Event()
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        sigterm_received.set()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    # Check whether manifest is missing, already superseded, or no longer active before spawn
+    initial_manifest = read_json_file(manifest_path_for(delegations_dir, job_id))
+    if initial_manifest is None:
+        if not is_worktree:
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
+        return 1
+    if not _manifest_matches_fence(initial_manifest, job_id, round_num, run_id):
+        return 0
+    if initial_manifest.get("managedWorktree"):
+        managed_worktree = True
+    if initial_manifest.get("state") not in ACTIVE_STATES:
+        if initial_manifest.get("state") in PROTECTED_EXTERNAL_STATES and not is_worktree:
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
+        return 0
+
+    if managed_worktree:
+        wt_ok, wt_reason = app_server_backend.validate_managed_worktree_path(
+            repo_root, delegations_dir, job_id, work_dir
+        )
+        if not wt_ok:
+            fail_ts = now_iso()
+
+            def _fail_wt(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                    return None
+                if disk.get("state") not in ACTIVE_STATES:
+                    return None
+                disk["state"] = "failed"
+                disk["phase"] = None
+                disk["activeTurnId"] = None
+                disk["controlSocketPath"] = None
+                disk["controlSocketStat"] = None
+                disk["committedResultRunId"] = None
+                disk["endedAt"] = fail_ts
+                disk["lastEventAt"] = fail_ts
+                disk["errorSummary"] = f"invalid_managed_worktree: {wt_reason}"
+                return disk
+
+            update_manifest_locked(delegations_dir, job_id, _fail_wt)
+            return 1
+
+    try:
+        prompt_text = prompt_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        def _fail_prompt(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                return None
+            if disk.get("state") not in ACTIVE_STATES:
+                return None
+            disk["state"] = "failed"
+            disk["phase"] = None
+            disk["activeTurnId"] = None
+            disk["controlSocketPath"] = None
+            disk["controlSocketStat"] = None
+            disk["committedResultRunId"] = None
+            disk["endedAt"] = now_iso()
+            disk["lastEventAt"] = disk["endedAt"]
+            disk["errorSummary"] = f"Supervisor failed to read prompt file: {exc}"
+            return disk
+
+        update_manifest_locked(delegations_dir, job_id, _fail_prompt)
+        if not is_worktree:
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
+        return 1
+
+    sup_pid = os.getpid()
+    sup_start_time = _get_pid_start_time(sup_pid)
+    init_fenced_out = False
+    init_externally_stopped = False
+    init_inactive = False
+
+    def _mark_sup_started(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal init_fenced_out, init_externally_stopped, init_inactive
+        if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+            init_fenced_out = True
+            return None
+        if disk.get("state") in PROTECTED_EXTERNAL_STATES:
+            init_externally_stopped = True
+            disk["supervisorPid"] = sup_pid
+            disk["supervisorPidStartTime"] = sup_start_time
+            disk["phase"] = None
+            disk["activeTurnId"] = None
+            disk["controlSocketPath"] = None
+            disk["controlSocketStat"] = None
+            return disk
+        if disk.get("state") not in ACTIVE_STATES:
+            init_inactive = True
+            return None
+        disk["supervisorPid"] = sup_pid
+        disk["supervisorPidStartTime"] = sup_start_time
+        return disk
+
+    sup_marked = update_manifest_locked(delegations_dir, job_id, _mark_sup_started)
+    if sup_marked is None:
+        if not is_worktree:
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
+        return 1
+    if init_fenced_out or init_inactive:
+        return 0
+    if init_externally_stopped:
+        if not is_worktree:
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
+        return 0
+
+    if not is_worktree:
+        lock_ok = update_repo_lock_pids(
+            delegations_dir,
+            repo_root,
+            job_id,
+            supervisor_pid=sup_pid,
+            supervisor_pid_start_time=sup_start_time,
+            expected_round=round_num,
+            expected_run_id=run_id,
+            backend="app-server",
+            app_server_url=listen_url if is_unix_transport else None,
+        )
+        if not lock_ok:
+            fail_ts = now_iso()
+
+            def _fail_lost_lock(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                    return None
+                if disk.get("state") not in ACTIVE_STATES:
+                    return None
+                disk["state"] = "failed"
+                disk["phase"] = None
+                disk["activeTurnId"] = None
+                disk["controlSocketPath"] = None
+                disk["controlSocketStat"] = None
+                disk["committedResultRunId"] = None
+                disk["endedAt"] = fail_ts
+                disk["lastEventAt"] = fail_ts
+                disk["errorSummary"] = "Repo lock ownership lost before spawning app-server"
+                return disk
+
+            update_manifest_locked(delegations_dir, job_id, _fail_lost_lock)
+            return 1
+
+    finalized = False
+    last_progress_flush_m = 0.0
+    last_flushed_phase: Optional[str] = None
+    progress_lock = threading.Lock()
+    observed_child_pid: Optional[int] = None
+    observed_child_start_time: Optional[str] = None
+    observed_thread_id: Optional[str] = resume_thread_id
+    observed_turn_id: Optional[str] = None
+    observed_sock_path: Optional[str] = None
+    observed_sock_stat: Optional[Dict[str, int]] = None
+    turn_submitting_flag = False
+    turn_started_flag = False
+    remote_confirmed_terminal = True
+    remote_submit_uncertain = False
+    observed_pre_submit_turn_ids: Optional[List[str]] = None
+    externally_stopped_seen = False
+    spawn_lock_lost = False
+
+    def _spawn_under_lock(spawn_fn: Callable[[], Any]) -> Any:
+        """Atomically check active/fence/lock, spawn stdio:// child, and register childPid under manifest lock."""
+        nonlocal observed_child_pid, observed_child_start_time, externally_stopped_seen, spawn_lock_lost
+        mpath = manifest_path_for(delegations_dir, job_id)
+        with file_flock(manifest_lock_path_for(delegations_dir, job_id)):
+            disk = read_json_file(mpath)
+            if (
+                disk is None
+                or sigterm_received.is_set()
+                or externally_stopped_seen
+                or not _manifest_matches_fence(disk, job_id, round_num, run_id)
+                or disk.get("state") in PROTECTED_EXTERNAL_STATES
+                or disk.get("state") not in ACTIVE_STATES
+            ):
+                if (
+                    disk is None
+                    or not _manifest_matches_fence(disk, job_id, round_num, run_id)
+                    or disk.get("state") in PROTECTED_EXTERNAL_STATES
+                ):
+                    externally_stopped_seen = True
+                raise app_server_backend.AppServerSpawnAbortedError(
+                    "Manifest fence or active state lost before spawning app-server"
+                )
+            if not is_worktree and not _verify_repo_lock_owned(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            ):
+                spawn_lock_lost = True
+                raise RuntimeError("Repo lock ownership lost before spawning app-server")
+
+            proc = spawn_fn()
+            c_pid: Optional[int] = None
+            c_start: Optional[str] = None
+            manifest_child_written = False
+            try:
+                c_pid = getattr(proc, "pid", None)
+                c_start = (
+                    _get_pid_start_time(c_pid)
+                    if isinstance(c_pid, int) and c_pid > 0
+                    else None
+                )
+                if isinstance(c_pid, int) and c_pid > 0:
+                    observed_child_pid = c_pid
+                    observed_child_start_time = c_start
+                    disk["supervisorPid"] = sup_pid
+                    disk["supervisorPidStartTime"] = sup_start_time
+                    disk["childPid"] = c_pid
+                    disk["childPidStartTime"] = c_start
+                    disk["lastEventAt"] = now_iso()
+                    atomic_write_json(mpath, disk)
+                    manifest_child_written = True
+                    if not is_worktree:
+                        lock_ok = update_repo_lock_pids(
+                            delegations_dir,
+                            repo_root,
+                            job_id,
+                            supervisor_pid=sup_pid,
+                            supervisor_pid_start_time=sup_start_time,
+                            child_pid=c_pid,
+                            child_pid_start_time=c_start,
+                            expected_round=round_num,
+                            expected_run_id=run_id,
+                        )
+                        if not lock_ok:
+                            spawn_lock_lost = True
+                            raise RuntimeError(
+                                "Repo lock ownership lost while registering app-server childPid"
+                            )
+            except Exception:
+                reaped = _reap_unregistered_child_proc(
+                    proc, expected_start_time=c_start
+                )
+                if reaped:
+                    observed_child_pid = None
+                    observed_child_start_time = None
+                    proc = None
+                    if manifest_child_written:
+                        disk["childPid"] = None
+                        disk["childPidStartTime"] = None
+                        try:
+                            atomic_write_json(mpath, disk)
+                        except OSError:
+                            pass
+                raise
+            return proc
+
+    def _on_control_socket_started(
+        control_sock_path: Path, sock_stat: Optional[Dict[str, int]]
+    ) -> None:
+        nonlocal observed_sock_path, observed_sock_stat, externally_stopped_seen
+        observed_sock_path = str(control_sock_path)
+        observed_sock_stat = dict(sock_stat) if isinstance(sock_stat, dict) else None
+
+        def _apply_sock(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            nonlocal externally_stopped_seen
+            if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                externally_stopped_seen = True
+                return None
+            disk["controlSocketPath"] = str(control_sock_path)
+            disk["controlSocketStat"] = (
+                dict(sock_stat) if isinstance(sock_stat, dict) else None
+            )
+            if disk.get("state") in PROTECTED_EXTERNAL_STATES:
+                externally_stopped_seen = True
+                return disk
+            return disk
+
+        update_manifest_locked(delegations_dir, job_id, _apply_sock)
+
+    def _on_thread_started(
+        tid: str, child_pid: Optional[int], control_sock_path: Optional[Path]
+    ) -> None:
+        nonlocal observed_child_pid, observed_child_start_time, observed_thread_id, externally_stopped_seen
+        ts = now_iso()
+        c_start = _get_pid_start_time(child_pid) if child_pid is not None else None
+        if tid:
+            observed_thread_id = tid
+        if child_pid is not None:
+            observed_child_pid = child_pid
+            observed_child_start_time = c_start
+
+        def _apply_thread(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            nonlocal externally_stopped_seen
+            if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                externally_stopped_seen = True
+                return None
+            if tid and not disk.get("childThreadId"):
+                disk["childThreadId"] = tid
+                disk["takeoverCommand"] = build_takeover_command(tid)
+            if child_pid is not None:
+                disk["childPid"] = child_pid
+                disk["childPidStartTime"] = c_start
+            if disk.get("state") in PROTECTED_EXTERNAL_STATES:
+                externally_stopped_seen = True
+                disk["phase"] = None
+                return disk
+            if control_sock_path is not None:
+                disk["controlSocketPath"] = str(control_sock_path)
+                if observed_sock_stat is not None and not disk.get("controlSocketStat"):
+                    disk["controlSocketStat"] = dict(observed_sock_stat)
+            disk["state"] = "running"
+            disk["lastEventAt"] = ts
+            return disk
+
+        update_manifest_locked(delegations_dir, job_id, _apply_thread)
+        if not is_worktree and (child_pid is not None or tid):
+            update_repo_lock_pids(
+                delegations_dir,
+                repo_root,
+                job_id,
+                supervisor_pid=sup_pid,
+                supervisor_pid_start_time=sup_start_time,
+                child_pid=child_pid,
+                child_pid_start_time=c_start,
+                expected_round=round_num,
+                expected_run_id=run_id,
+                child_thread_id=tid or None,
+            )
+
+    def _send_turn_start_under_lock(
+        tid: str,
+        pre_turn_ids: Optional[Sequence[str]],
+        send_fn: Callable[[], None],
+    ) -> None:
+        """Atomically check active/fence/lock, persist uncertain submit state, and write turn/start bytes under manifest lock."""
+        nonlocal observed_thread_id, observed_pre_submit_turn_ids
+        nonlocal turn_submitting_flag, remote_confirmed_terminal, remote_submit_uncertain
+        nonlocal externally_stopped_seen
+        ts = now_iso()
+        pre_list: Optional[List[str]] = (
+            [str(x).strip() for x in pre_turn_ids if isinstance(x, str) and x.strip()]
+            if pre_turn_ids is not None
+            else None
+        )
+        mpath = manifest_path_for(delegations_dir, job_id)
+        with file_flock(manifest_lock_path_for(delegations_dir, job_id)):
+            disk = read_json_file(mpath)
+            if (
+                disk is None
+                or sigterm_received.is_set()
+                or externally_stopped_seen
+                or not _manifest_matches_fence(disk, job_id, round_num, run_id)
+                or disk.get("state") in PROTECTED_EXTERNAL_STATES
+                or disk.get("state") not in ACTIVE_STATES
+            ):
+                if (
+                    disk is None
+                    or not _manifest_matches_fence(disk, job_id, round_num, run_id)
+                    or disk.get("state") in PROTECTED_EXTERNAL_STATES
+                ):
+                    externally_stopped_seen = True
+                raise app_server_backend.AppServerTurnStartAbortedError(
+                    "Manifest fence or active state lost before sending turn/start"
+                )
+            if not is_worktree and not _verify_repo_lock_owned(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            ):
+                raise RuntimeError("Repo lock ownership lost before sending turn/start")
+
+            if tid:
+                disk["childThreadId"] = tid
+                if not disk.get("takeoverCommand"):
+                    disk["takeoverCommand"] = build_takeover_command(tid)
+            disk["activeTurnId"] = None
+            disk["lastTurnId"] = None
+            disk["lastTurnRunId"] = None
+            if is_unix_transport:
+                disk["remoteTurnConfirmedTerminal"] = False
+                disk["remoteTurnSubmitUncertain"] = True
+                disk["preSubmitTurnIds"] = (
+                    list(pre_list) if pre_list is not None else None
+                )
+            disk["lastEventAt"] = ts
+            atomic_write_json(mpath, disk)
+
+            if not is_worktree:
+                lock_ok = update_repo_lock_pids(
+                    delegations_dir,
+                    repo_root,
+                    job_id,
+                    expected_round=round_num,
+                    expected_run_id=run_id,
+                    child_thread_id=tid or None,
+                    clear_turn_ids=True,
+                    remote_turn_confirmed_terminal=(False if is_unix_transport else None),
+                    remote_turn_submit_uncertain=(True if is_unix_transport else None),
+                    pre_submit_turn_ids=(
+                        list(pre_list)
+                        if (is_unix_transport and pre_list is not None)
+                        else None
+                    ),
+                )
+                if not lock_ok:
+                    if is_unix_transport:
+                        disk["remoteTurnConfirmedTerminal"] = True
+                        disk["remoteTurnSubmitUncertain"] = False
+                        atomic_write_json(mpath, disk)
+                    raise RuntimeError("Repo lock ownership lost before sending turn/start")
+
+            if tid:
+                observed_thread_id = tid
+            observed_pre_submit_turn_ids = (
+                list(pre_list) if pre_list is not None else None
+            )
+            turn_submitting_flag = True
+            if is_unix_transport:
+                remote_confirmed_terminal = False
+                remote_submit_uncertain = True
+
+            # Write turn/start request bytes onto transport while still holding manifest lock;
+            # lock is released immediately before waiting for the JSON-RPC response.
+            send_fn()
+
+    def _on_turn_submit_rejected(_exc: Exception) -> None:
+        """Server explicitly rejected turn/start with JSON-RPC error -> clear uncertain state."""
+        nonlocal turn_submitting_flag, remote_confirmed_terminal, remote_submit_uncertain
+        turn_submitting_flag = False
+        remote_submit_uncertain = False
+        remote_confirmed_terminal = True
+        if not is_unix_transport:
+            return
+
+        def _clear_rejected(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                return None
+            if _current_run_turn_id(disk, run_id) is not None:
+                return None
+            disk["remoteTurnSubmitUncertain"] = False
+            disk["remoteTurnConfirmedTerminal"] = True
+            return disk
+
+        update_manifest_locked(delegations_dir, job_id, _clear_rejected)
+        if not is_worktree:
+            update_repo_lock_pids(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+                remote_turn_confirmed_terminal=True,
+                remote_turn_submit_uncertain=False,
+            )
+
+    def _on_turn_started(turn_id: str) -> None:
+        nonlocal observed_turn_id, turn_started_flag, remote_confirmed_terminal, remote_submit_uncertain, externally_stopped_seen
+        ts = now_iso()
+        observed_turn_id = turn_id
+        turn_started_flag = True
+        remote_submit_uncertain = False
+        if is_unix_transport:
+            remote_confirmed_terminal = False
+
+        def _apply_turn(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            nonlocal externally_stopped_seen
+            if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                externally_stopped_seen = True
+                return None
+            disk["lastTurnId"] = turn_id
+            disk["lastTurnRunId"] = run_id
+            if is_unix_transport:
+                disk["remoteTurnConfirmedTerminal"] = False
+                disk["remoteTurnSubmitUncertain"] = False
+            if disk.get("state") in PROTECTED_EXTERNAL_STATES:
+                externally_stopped_seen = True
+                if is_unix_transport:
+                    disk["activeTurnId"] = turn_id
+                return disk
+            disk["activeTurnId"] = turn_id
+            disk["lastEventAt"] = ts
+            if disk.get("state") == "starting":
+                disk["state"] = "running"
+            return disk
+
+        update_manifest_locked(delegations_dir, job_id, _apply_turn)
+        if not is_worktree:
+            update_repo_lock_pids(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+                active_turn_id=turn_id,
+                last_turn_id=turn_id,
+                last_turn_run_id=run_id,
+                remote_turn_confirmed_terminal=(False if is_unix_transport else None),
+                remote_turn_submit_uncertain=(False if is_unix_transport else None),
+            )
+
+    def _on_progress(
+        last_tool: Optional[str],
+        phase: str,
+        token_usage: Optional[Dict[str, Any]],
+    ) -> None:
+        nonlocal last_progress_flush_m, last_flushed_phase
+        now_m = time.monotonic()
+        with progress_lock:
+            phase_changed = phase != last_flushed_phase
+            if not phase_changed and (now_m - last_progress_flush_m) < 0.2:
+                return
+            last_progress_flush_m = now_m
+            last_flushed_phase = phase
+
+        ts = now_iso()
+
+        def _apply_progress(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                return None
+            if disk.get("state") in PROTECTED_EXTERNAL_STATES:
+                return None
+            if last_tool is not None:
+                disk["lastTool"] = last_tool
+            if phase:
+                disk["phase"] = phase
+            if token_usage is not None:
+                disk["tokenUsage"] = token_usage
+            disk["lastEventAt"] = ts
+            if disk.get("state") == "starting":
+                disk["state"] = "running"
+            return disk
+
+        update_manifest_locked(delegations_dir, job_id, _apply_progress)
+
+    def _is_externally_stopped() -> bool:
+        if sigterm_received.is_set() or externally_stopped_seen:
+            return True
+        disk = read_json_file(manifest_path_for(delegations_dir, job_id))
+        if disk is None:
+            # Manifest disappeared mid-run: stop child cleanly!
+            return True
+        if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+            return True
+        return disk.get("state") in PROTECTED_EXTERNAL_STATES
+
+    round_cfg = app_server_backend.AppServerRoundConfig(
+        codex_bin=codex_bin,
+        job_id=job_id,
+        job_dir=job_dir,
+        round_num=round_num,
+        cwd=work_dir,
+        prompt_text=prompt_text,
+        mode=mode,
+        run_id=run_id,
+        thread_id=resume_thread_id,
+        model=model_arg,
+        effort=effort_arg,
+        service_tier=service_tier_arg,
+        images=images,
+        output_schema_path=schema_file,
+        disabled_plugin_ids=disabled_plugins,
+        listen_url=listen_url,
+        result_file=result_file,
+        round_events_file=events_file,
+        master_events_file=master_events_file,
+        stream_file=stream_file,
+        stderr_file=stderr_file,
+    )
+
+    try:
+        round_res = app_server_backend.run_app_server_round(
+            round_cfg,
+            spawn_under_lock=_spawn_under_lock,
+            on_thread_started=_on_thread_started,
+            send_turn_start_under_lock=_send_turn_start_under_lock,
+            on_turn_submit_rejected=_on_turn_submit_rejected,
+            on_turn_started=_on_turn_started,
+            on_progress=_on_progress,
+            on_control_socket_started=_on_control_socket_started,
+            is_externally_stopped=_is_externally_stopped,
+        )
+
+        if round_res.thread_id:
+            observed_thread_id = round_res.thread_id
+        if round_res.turn_id:
+            observed_turn_id = round_res.turn_id
+        if round_res.pre_submit_turn_ids is not None:
+            observed_pre_submit_turn_ids = list(round_res.pre_submit_turn_ids)
+        if round_res.control_socket_stat is not None:
+            observed_sock_stat = dict(round_res.control_socket_stat)
+        if round_res.control_socket_path is not None and observed_sock_path is None:
+            observed_sock_path = str(round_res.control_socket_path)
+
+        if is_unix_transport:
+            remote_submit_uncertain = (
+                bool(round_res.turn_submit_uncertain) and observed_turn_id is None
+            )
+            remote_confirmed_terminal = (
+                bool(round_res.turn_confirmed_terminal)
+                and not bool(round_res.protocol_error)
+                and not remote_submit_uncertain
+            )
+            if not remote_confirmed_terminal and observed_thread_id:
+                probe = app_server_backend.probe_unix_turn_status(
+                    listen_url,
+                    observed_thread_id,
+                    turn_id=observed_turn_id,
+                    timeout=3.0,
+                    pre_submit_turn_ids=observed_pre_submit_turn_ids,
+                    submit_uncertain=remote_submit_uncertain,
+                )
+                if probe.get("ok") and probe.get("terminal") is True:
+                    remote_confirmed_terminal = True
+                    remote_submit_uncertain = False
+        else:
+            remote_confirmed_terminal = True
+            remote_submit_uncertain = False
+
+        stdio_exit_ok = (listen_url != "stdio://") or (round_res.exit_code == 0)
+        round_succeeded = bool(
+            round_res.ok
+            and stdio_exit_ok
+            and round_res.turn_confirmed_terminal
+            and not round_res.protocol_error
+        )
+
+        valid_result = False
+        parsed_result: Optional[Dict[str, Any]] = None
+        result_err: Optional[str] = None
+        used_fallback_result = False
+
+        if round_succeeded:
+            valid_result, parsed_result, result_err = load_and_validate_result_file(result_file)
+            if not valid_result and round_res.final_message:
+                try:
+                    candidate = json.loads(round_res.final_message)
+                    ok_cand, parsed_cand, cand_err = validate_result_payload(candidate)
+                    if ok_cand and parsed_cand is not None:
+                        valid_result, parsed_result, result_err = True, parsed_cand, None
+                        used_fallback_result = True
+                    elif cand_err and result_err:
+                        result_err = f"{result_err}; fallback final_message invalid: {cand_err}"
+                except ValueError as exc:
+                    if result_err:
+                        result_err = f"{result_err}; fallback final_message not valid JSON: {exc}"
+
+        final_ts = now_iso()
+        timings_dict: Dict[str, Optional[str]] = dict(round_res.timings)
+        timings_dict["finalizedAt"] = final_ts
+        commit_fenced_out = False
+        sock_to_unlink_final: Optional[Tuple[Optional[str], Any]] = None
+
+        def _finalize(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            nonlocal commit_fenced_out, sock_to_unlink_final
+            if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                commit_fenced_out = True
+                return None
+
+            if round_res.thread_id and not disk.get("childThreadId"):
+                disk["childThreadId"] = round_res.thread_id
+                disk["takeoverCommand"] = build_takeover_command(round_res.thread_id)
+            if observed_turn_id:
+                disk["lastTurnId"] = observed_turn_id
+                disk["lastTurnRunId"] = run_id
+            else:
+                disk["lastTurnId"] = None
+                disk["lastTurnRunId"] = None
+            if round_res.last_tool is not None:
+                disk["lastTool"] = round_res.last_tool
+            if round_res.token_usage is not None:
+                disk["tokenUsage"] = round_res.token_usage
+            if is_unix_transport:
+                disk["remoteTurnConfirmedTerminal"] = remote_confirmed_terminal
+                disk["remoteTurnSubmitUncertain"] = (
+                    False if remote_confirmed_terminal else remote_submit_uncertain
+                )
+                if observed_pre_submit_turn_ids is not None:
+                    disk["preSubmitTurnIds"] = list(observed_pre_submit_turn_ids)
+                elif "preSubmitTurnIds" not in disk:
+                    disk["preSubmitTurnIds"] = None
+                if remote_confirmed_terminal:
+                    disk["activeTurnId"] = None
+                elif observed_turn_id:
+                    disk["activeTurnId"] = observed_turn_id
+                else:
+                    disk["activeTurnId"] = None
+            else:
+                disk["activeTurnId"] = None
+            if disk.get("controlSocketPath") and disk.get("controlSocketStat"):
+                sock_to_unlink_final = (
+                    str(disk["controlSocketPath"]),
+                    disk["controlSocketStat"],
+                )
+            elif observed_sock_path and observed_sock_stat:
+                sock_to_unlink_final = (observed_sock_path, observed_sock_stat)
+            disk["controlSocketPath"] = None
+            disk["controlSocketStat"] = None
+            disk["phase"] = None
+            disk["timings"] = dict(timings_dict)
+
+            # CRITICAL RACE GUARD: NEVER overwrite human_takeover or cancelled,
+            # and NEVER publish latest_result_file when externally stopped!
+            if disk.get("state") in PROTECTED_EXTERNAL_STATES:
+                if not disk.get("endedAt"):
+                    disk["endedAt"] = final_ts
+                return disk
+
+            if round_succeeded and valid_result and parsed_result is not None:
+                if used_fallback_result:
+                    atomic_write_json(result_file, parsed_result)
+                atomic_write_json(latest_result_file, parsed_result)
+                r_status = parsed_result["status"]
+                disk["state"] = r_status
+                disk["resultPath"] = str(result_file)
+                disk["committedResultRunId"] = run_id
+                if r_status in ("blocked", "failed"):
+                    disk["errorSummary"] = (
+                        parsed_result.get("blocker_reason")
+                        or parsed_result.get("summary")
+                        or round_res.error_message
+                        or f"Codex reported status '{r_status}'"
+                    )
+                else:
+                    disk["errorSummary"] = None
+            else:
+                disk["state"] = "failed"
+                disk["committedResultRunId"] = None
+                tail_err = _read_tail_error(stderr_file)
+                if round_res.turn_status == "interrupted":
+                    disk["errorSummary"] = (
+                        round_res.error_message
+                        or tail_err
+                        or "App-server turn was interrupted"
+                    )
+                elif round_res.turn_status == "stopped":
+                    disk["errorSummary"] = (
+                        round_res.error_message
+                        or tail_err
+                        or "App-server turn stopped unexpectedly"
+                    )
+                elif not round_succeeded:
+                    disk["errorSummary"] = (
+                        round_res.error_message
+                        or tail_err
+                        or f"App-server turn failed (status={round_res.turn_status}, exitCode={round_res.exit_code})"
+                    )
+                else:
+                    disk["errorSummary"] = (
+                        result_err
+                        or tail_err
+                        or "App-server turn completed without valid result.json"
+                    )
+
+            disk["endedAt"] = final_ts
+            disk["lastEventAt"] = final_ts
+            return disk
+
+        update_manifest_locked(delegations_dir, job_id, _finalize)
+        if not commit_fenced_out and sock_to_unlink_final is not None:
+            _try_unlink_control_socket(
+                delegations_dir,
+                job_id,
+                sock_to_unlink_final[0],
+                sock_to_unlink_final[1],
+                run_id=run_id,
+            )
+        if not commit_fenced_out:
+            try:
+                atomic_write_json(
+                    timings_file,
+                    {
+                        "jobId": job_id,
+                        "round": round_num,
+                        "runId": run_id,
+                        "backend": "app-server",
+                        "exitCode": round_res.exit_code,
+                        "turnStatus": round_res.turn_status,
+                        "turnConfirmedTerminal": remote_confirmed_terminal,
+                        "steerCount": round_res.steer_count,
+                        **timings_dict,
+                    },
+                )
+            except OSError:
+                pass
+        finalized = True
+        return 1 if spawn_lock_lost else 0
+    except Exception as exc:
+        if is_unix_transport and (turn_submitting_flag or turn_started_flag):
+            remote_confirmed_terminal = False
+        if not finalized:
+            err_msg = _truncate(f"Supervisor unexpected error: {exc}", 240)
+            err_ts = now_iso()
+            sock_to_unlink_err: Optional[Tuple[Optional[str], Any]] = None
+
+            def _fail_unexpected(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                nonlocal sock_to_unlink_err
+                if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                    return None
+                disk["phase"] = None
+                if is_unix_transport and not remote_confirmed_terminal:
+                    disk["remoteTurnConfirmedTerminal"] = False
+                    disk["remoteTurnSubmitUncertain"] = (
+                        remote_submit_uncertain and observed_turn_id is None
+                    )
+                    if observed_pre_submit_turn_ids is not None:
+                        disk["preSubmitTurnIds"] = list(observed_pre_submit_turn_ids)
+                    elif "preSubmitTurnIds" not in disk:
+                        disk["preSubmitTurnIds"] = None
+                else:
+                    disk["activeTurnId"] = None
+                if disk.get("controlSocketPath") and disk.get("controlSocketStat"):
+                    sock_to_unlink_err = (
+                        str(disk["controlSocketPath"]),
+                        disk["controlSocketStat"],
+                    )
+                elif observed_sock_path and observed_sock_stat:
+                    sock_to_unlink_err = (observed_sock_path, observed_sock_stat)
+                disk["controlSocketPath"] = None
+                disk["controlSocketStat"] = None
+                if disk.get("state") in PROTECTED_EXTERNAL_STATES:
+                    if not disk.get("endedAt"):
+                        disk["endedAt"] = err_ts
+                    return disk
+                disk["state"] = "failed"
+                disk["committedResultRunId"] = None
+                disk["endedAt"] = err_ts
+                disk["lastEventAt"] = err_ts
+                if not disk.get("errorSummary"):
+                    disk["errorSummary"] = err_msg
+                return disk
+
+            try:
+                update_manifest_locked(delegations_dir, job_id, _fail_unexpected)
+            except Exception:
+                pass
+            if sock_to_unlink_err is not None:
+                _try_unlink_control_socket(
+                    delegations_dir,
+                    job_id,
+                    sock_to_unlink_err[0],
+                    sock_to_unlink_err[1],
+                    run_id=run_id,
+                )
+        return 1
+    finally:
+        if not is_worktree and not spawn_lock_lost:
+            try:
+                can_release_lock = True
+                if is_unix_transport and not remote_confirmed_terminal:
+                    can_release_lock = False
+                elif observed_child_pid is not None and _is_pid_alive_or_unknown(
+                    observed_child_pid, observed_child_start_time
+                ):
+                    can_release_lock = False
+
+                if can_release_lock:
+                    release_repo_lock(
+                        delegations_dir,
+                        repo_root,
+                        job_id,
+                        expected_round=round_num,
+                        expected_run_id=run_id,
+                    )
+                elif is_unix_transport:
+                    update_repo_lock_pids(
+                        delegations_dir,
+                        repo_root,
+                        job_id,
+                        expected_round=round_num,
+                        expected_run_id=run_id,
+                        child_thread_id=observed_thread_id,
+                        active_turn_id=observed_turn_id,
+                        last_turn_id=observed_turn_id,
+                        last_turn_run_id=(run_id if observed_turn_id else None),
+                        clear_turn_ids=(observed_turn_id is None),
+                        remote_turn_confirmed_terminal=False,
+                        remote_turn_submit_uncertain=(
+                            remote_submit_uncertain and observed_turn_id is None
+                        ),
+                        pre_submit_turn_ids=(
+                            list(observed_pre_submit_turn_ids)
+                            if observed_pre_submit_turn_ids is not None
+                            else None
+                        ),
+                    )
+            except Exception:
+                pass
+
+
 def run_supervisor(
     delegations_dir: Path,
     job_id: str,
     round_num: int,
     cmd_json_path: Path,
+    expected_run_id: Optional[str] = None,
 ) -> int:
     job_dir = job_dir_for(delegations_dir, job_id)
     cmd_spec = read_json_file(cmd_json_path)
     if not cmd_spec:
         return 1
+
+    if str(cmd_spec.get("backend") or LEGACY_MANIFEST_BACKEND) == "app-server":
+        return _run_app_server_supervisor(
+            delegations_dir=delegations_dir,
+            job_id=job_id,
+            round_num=round_num,
+            cmd_spec=cmd_spec,
+            expected_run_id=expected_run_id,
+        )
 
     argv: List[str] = cmd_spec["argv"]
     cwd: str = cmd_spec["cwd"]
@@ -1573,12 +3523,30 @@ def run_supervisor(
     events_file = Path(cmd_spec["eventsFile"])
     master_events_file = job_dir / "events.jsonl"
     stderr_file = Path(cmd_spec["stderrFile"])
+    timings_file = Path(
+        cmd_spec.get("timingsFile") or (job_dir / f"round-{round_num}-timings.json")
+    )
     repo_root: str = cmd_spec["repoRoot"]
     is_worktree: bool = bool(cmd_spec.get("isWorktree"))
+    managed_worktree: bool = bool(cmd_spec.get("managedWorktree"))
+    run_id: Optional[str] = (
+        expected_run_id if expected_run_id is not None else cmd_spec.get("runId")
+    )
+
+    timings: Dict[str, Optional[str]] = {
+        "spawnedAt": None,
+        "firstEventAt": None,
+        "turnCompletedAt": None,
+        "stdoutEofAt": None,
+        "processExitedAt": None,
+        "finalizedAt": None,
+    }
 
     child_proc: Optional[subprocess.Popen[str]] = None
+    sigterm_received = threading.Event()
 
     def _handle_sigterm(signum: int, _frame: Any) -> None:
+        sigterm_received.set()
         if child_proc is not None and child_proc.poll() is None:
             try:
                 child_proc.send_signal(signal.SIGTERM)
@@ -1589,12 +3557,135 @@ def run_supervisor(
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
-    # Check whether manifest was already cancelled/taken over before we even spawn
+    # Check whether manifest is missing, already superseded, or no longer active before spawn
     initial_manifest = read_json_file(manifest_path_for(delegations_dir, job_id))
-    if initial_manifest and initial_manifest.get("state") in PROTECTED_EXTERNAL_STATES:
+    if initial_manifest is None:
         if not is_worktree:
-            release_repo_lock(delegations_dir, repo_root, job_id)
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
+        return 1
+    if not _manifest_matches_fence(initial_manifest, job_id, round_num, run_id):
         return 0
+    if initial_manifest.get("managedWorktree"):
+        managed_worktree = True
+    if initial_manifest.get("state") not in ACTIVE_STATES:
+        if initial_manifest.get("state") in PROTECTED_EXTERNAL_STATES and not is_worktree:
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
+        return 0
+
+    if managed_worktree:
+        wt_ok, wt_reason = app_server_backend.validate_managed_worktree_path(
+            repo_root, delegations_dir, job_id, cwd
+        )
+        if not wt_ok:
+            fail_ts = now_iso()
+
+            def _fail_wt_exec(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                    return None
+                if disk.get("state") not in ACTIVE_STATES:
+                    return None
+                disk["state"] = "failed"
+                disk["phase"] = None
+                disk["committedResultRunId"] = None
+                disk["endedAt"] = fail_ts
+                disk["lastEventAt"] = fail_ts
+                disk["errorSummary"] = f"invalid_managed_worktree: {wt_reason}"
+                return disk
+
+            update_manifest_locked(delegations_dir, job_id, _fail_wt_exec)
+            return 1
+
+    # Atomically verify active manifest + fence and record supervisorPid BEFORE spawning child,
+    # then verify repo lock ownership BEFORE spawning child so a late supervisor never spawns
+    # after losing its manifest or repo lock.
+    sup_pid = os.getpid()
+    sup_start_time = _get_pid_start_time(sup_pid)
+    pre_fenced_out = False
+    pre_externally_stopped = False
+    pre_inactive = False
+
+    def _mark_exec_sup_started(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal pre_fenced_out, pre_externally_stopped, pre_inactive
+        if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+            pre_fenced_out = True
+            return None
+        if disk.get("state") in PROTECTED_EXTERNAL_STATES:
+            pre_externally_stopped = True
+            disk["supervisorPid"] = sup_pid
+            disk["supervisorPidStartTime"] = sup_start_time
+            disk["phase"] = None
+            return disk
+        if disk.get("state") not in ACTIVE_STATES:
+            pre_inactive = True
+            return None
+        disk["supervisorPid"] = sup_pid
+        disk["supervisorPidStartTime"] = sup_start_time
+        return disk
+
+    pre_marked = update_manifest_locked(delegations_dir, job_id, _mark_exec_sup_started)
+    if pre_marked is None:
+        if not is_worktree:
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
+        return 1
+    if pre_fenced_out or pre_inactive:
+        return 0
+    if pre_externally_stopped:
+        if not is_worktree:
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
+        return 0
+
+    if not is_worktree:
+        lock_ok = update_repo_lock_pids(
+            delegations_dir,
+            repo_root,
+            job_id,
+            supervisor_pid=sup_pid,
+            supervisor_pid_start_time=sup_start_time,
+            expected_round=round_num,
+            expected_run_id=run_id,
+        )
+        if not lock_ok:
+            fail_ts = now_iso()
+
+            def _fail_exec_lost_lock(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                    return None
+                if disk.get("state") not in ACTIVE_STATES:
+                    return None
+                disk["state"] = "failed"
+                disk["phase"] = None
+                disk["committedResultRunId"] = None
+                disk["endedAt"] = fail_ts
+                disk["lastEventAt"] = fail_ts
+                disk["errorSummary"] = "Repo lock ownership lost before spawning codex"
+                return disk
+
+            update_manifest_locked(delegations_dir, job_id, _fail_exec_lost_lock)
+            return 1
 
     prompt_fh = None
     stderr_fh = None
@@ -1606,10 +3697,15 @@ def run_supervisor(
             prompt_fh.close()
         if stderr_fh is not None:
             stderr_fh.close()
+
         def _fail_open(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                return None
             if disk.get("state") in PROTECTED_EXTERNAL_STATES:
                 return None
             disk["state"] = "failed"
+            disk["phase"] = None
+            disk["committedResultRunId"] = None
             disk["endedAt"] = now_iso()
             disk["lastEventAt"] = disk["endedAt"]
             disk["errorSummary"] = f"Supervisor failed to open I/O files: {exc}"
@@ -1617,61 +3713,271 @@ def run_supervisor(
 
         update_manifest_locked(delegations_dir, job_id, _fail_open)
         if not is_worktree:
-            release_repo_lock(delegations_dir, repo_root, job_id)
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
         return 1
 
-    try:
-        child_proc = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=build_child_codex_env(),
-            stdin=prompt_fh,
-            stdout=subprocess.PIPE,
-            stderr=stderr_fh,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
-    except OSError as exc:
+    # Execute pre-spawn active/fence/lock check, subprocess.Popen, and childPid +
+    # repo-lock registration atomically inside ONE SINGLE manifest flock critical
+    # section so a concurrent cancel/takeover NEVER sees a window where the child
+    # was spawned without childPid persisted!
+    mpath = manifest_path_for(delegations_dir, job_id)
+    child_proc: Optional[subprocess.Popen[str]] = None
+    c_pid: Optional[int] = None
+    c_start_time: Optional[str] = None
+    abort_rc: Optional[int] = None
+    release_lock_on_abort = False
+
+    with file_flock(manifest_lock_path_for(delegations_dir, job_id)):
+        pre_spawn_disk = read_json_file(mpath)
+        if (
+            pre_spawn_disk is None
+            or sigterm_received.is_set()
+            or not _manifest_matches_fence(pre_spawn_disk, job_id, round_num, run_id)
+            or pre_spawn_disk.get("state") in PROTECTED_EXTERNAL_STATES
+            or pre_spawn_disk.get("state") not in ACTIVE_STATES
+        ):
+            abort_rc = 1 if pre_spawn_disk is None else 0
+            release_lock_on_abort = bool(
+                not is_worktree
+                and (
+                    pre_spawn_disk is None
+                    or (
+                        _manifest_matches_fence(pre_spawn_disk, job_id, round_num, run_id)
+                        and pre_spawn_disk.get("state") in PROTECTED_EXTERNAL_STATES
+                        and not _has_pending_stop(pre_spawn_disk)
+                    )
+                )
+            )
+        elif not is_worktree and not _verify_repo_lock_owned(
+            delegations_dir,
+            repo_root,
+            job_id,
+            expected_round=round_num,
+            expected_run_id=run_id,
+        ):
+            fail_ts = now_iso()
+            pre_spawn_disk["state"] = "failed"
+            pre_spawn_disk["phase"] = None
+            pre_spawn_disk["committedResultRunId"] = None
+            pre_spawn_disk["endedAt"] = fail_ts
+            pre_spawn_disk["lastEventAt"] = fail_ts
+            pre_spawn_disk["errorSummary"] = "Repo lock ownership lost before spawning codex"
+            atomic_write_json(mpath, pre_spawn_disk)
+            abort_rc = 1
+        else:
+            try:
+                child_proc = subprocess.Popen(
+                    argv,
+                    cwd=cwd,
+                    env=build_child_codex_env(),
+                    stdin=prompt_fh,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_fh,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+            except OSError as exc:
+                fail_ts = now_iso()
+                pre_spawn_disk["state"] = "failed"
+                pre_spawn_disk["phase"] = None
+                pre_spawn_disk["committedResultRunId"] = None
+                pre_spawn_disk["endedAt"] = fail_ts
+                pre_spawn_disk["lastEventAt"] = fail_ts
+                pre_spawn_disk["errorSummary"] = f"Failed to spawn codex: {exc}"
+                atomic_write_json(mpath, pre_spawn_disk)
+                abort_rc = 1
+                release_lock_on_abort = not is_worktree
+            else:
+                manifest_child_written = False
+                try:
+                    timings["spawnedAt"] = now_iso()
+                    c_pid = child_proc.pid
+                    c_start_time = _get_pid_start_time(c_pid)
+                    pre_spawn_disk["supervisorPid"] = sup_pid
+                    pre_spawn_disk["supervisorPidStartTime"] = sup_start_time
+                    pre_spawn_disk["childPid"] = c_pid
+                    pre_spawn_disk["childPidStartTime"] = c_start_time
+                    pre_spawn_disk["timings"] = dict(timings)
+                    pre_spawn_disk["state"] = "running"
+                    pre_spawn_disk["phase"] = None
+                    pre_spawn_disk["lastEventAt"] = timings["spawnedAt"]
+                    atomic_write_json(mpath, pre_spawn_disk)
+                    manifest_child_written = True
+                    if not is_worktree:
+                        lock_ok = update_repo_lock_pids(
+                            delegations_dir,
+                            repo_root,
+                            job_id,
+                            supervisor_pid=sup_pid,
+                            supervisor_pid_start_time=sup_start_time,
+                            child_pid=c_pid,
+                            child_pid_start_time=c_start_time,
+                            expected_round=round_num,
+                            expected_run_id=run_id,
+                        )
+                        if not lock_ok:
+                            reaped = _reap_unregistered_child_proc(
+                                child_proc, expected_start_time=c_start_time
+                            )
+                            if child_proc is not None and child_proc.stdout is not None:
+                                try:
+                                    child_proc.stdout.close()
+                                except OSError:
+                                    pass
+                            if reaped:
+                                child_proc = None
+                                c_pid = None
+                                c_start_time = None
+                                pre_spawn_disk["childPid"] = None
+                                pre_spawn_disk["childPidStartTime"] = None
+                            fail_ts = now_iso()
+                            pre_spawn_disk["state"] = "failed"
+                            pre_spawn_disk["phase"] = None
+                            pre_spawn_disk["committedResultRunId"] = None
+                            pre_spawn_disk["endedAt"] = fail_ts
+                            pre_spawn_disk["lastEventAt"] = fail_ts
+                            pre_spawn_disk["errorSummary"] = (
+                                "Repo lock ownership lost while registering codex childPid"
+                            )
+                            try:
+                                atomic_write_json(mpath, pre_spawn_disk)
+                            except OSError:
+                                pass
+                            abort_rc = 1
+                            release_lock_on_abort = False
+                except Exception:
+                    reaped = _reap_unregistered_child_proc(
+                        child_proc, expected_start_time=c_start_time
+                    )
+                    if child_proc is not None and child_proc.stdout is not None:
+                        try:
+                            child_proc.stdout.close()
+                        except OSError:
+                            pass
+                    if reaped:
+                        child_proc = None
+                        c_pid = None
+                        c_start_time = None
+                        if manifest_child_written:
+                            pre_spawn_disk["childPid"] = None
+                            pre_spawn_disk["childPidStartTime"] = None
+                            try:
+                                atomic_write_json(mpath, pre_spawn_disk)
+                            except OSError:
+                                pass
+                    try:
+                        prompt_fh.close()
+                    except OSError:
+                        pass
+                    try:
+                        stderr_fh.close()
+                    except OSError:
+                        pass
+                    raise
+
+    if abort_rc is not None:
         prompt_fh.close()
         stderr_fh.close()
+        if release_lock_on_abort:
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
+        return abort_rc
 
-        def _fail_spawn(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            if disk.get("state") in PROTECTED_EXTERNAL_STATES:
-                return None
-            disk["state"] = "failed"
-            disk["endedAt"] = now_iso()
-            disk["lastEventAt"] = disk["endedAt"]
-            disk["errorSummary"] = f"Failed to spawn codex: {exc}"
-            return disk
-
-        update_manifest_locked(delegations_dir, job_id, _fail_spawn)
-        if not is_worktree:
-            release_repo_lock(delegations_dir, repo_root, job_id)
-        return 1
-
+    assert child_proc is not None and c_pid is not None
     # Child owns inherited FDs now
     prompt_fh.close()
 
-    sup_pid = os.getpid()
-    c_pid = child_proc.pid
     finalized = False
+    watchdog_stop = threading.Event()
+    watchdog_thread: Optional[threading.Thread] = None
 
     try:
-        def _mark_spawned(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            disk["supervisorPid"] = sup_pid
-            disk["childPid"] = c_pid
-            if disk.get("state") not in PROTECTED_EXTERNAL_STATES:
-                disk["state"] = "running"
-                disk["lastEventAt"] = now_iso()
-            return disk
-
-        update_manifest_locked(delegations_dir, job_id, _mark_spawned)
-        if not is_worktree:
-            update_repo_lock_pids(
-                delegations_dir, repo_root, job_id, supervisor_pid=sup_pid, child_pid=c_pid
+        if sigterm_received.is_set():
+            stopped_sig = terminate_pid_gracefully(
+                c_pid,
+                first_sig=signal.SIGINT,
+                wait_seconds=1.0,
+                fallback_sig=signal.SIGTERM,
+                fallback_wait=1.0,
+                force_sig=signal.SIGKILL,
+                force_wait=0.5,
+                expected_start_time=c_start_time,
             )
+            if stopped_sig:
+                try:
+                    child_proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            if child_proc.poll() is None:
+                _reap_unregistered_child_proc(
+                    child_proc, expected_start_time=c_start_time
+                )
+            timings["processExitedAt"] = now_iso()
+            timings["finalizedAt"] = timings["processExitedAt"]
+            try:
+                atomic_write_json(
+                    timings_file,
+                    {
+                        "jobId": job_id,
+                        "round": round_num,
+                        "runId": run_id,
+                        "exitCode": child_proc.returncode,
+                        **timings,
+                    },
+                )
+            except OSError:
+                pass
+            finalized = True
+            return 0
+
+        manifest_disappeared = threading.Event()
+        mpath = manifest_path_for(delegations_dir, job_id)
+
+        def _manifest_watchdog() -> None:
+            while not watchdog_stop.wait(0.2):
+                if child_proc.poll() is not None:
+                    return
+                if not mpath.exists():
+                    manifest_disappeared.set()
+                    stopped_wd = terminate_pid_gracefully(
+                        c_pid,
+                        first_sig=signal.SIGTERM,
+                        wait_seconds=1.0,
+                        fallback_sig=signal.SIGKILL,
+                        fallback_wait=0.5,
+                        expected_start_time=c_start_time,
+                    )
+                    if not stopped_wd and child_proc.poll() is None:
+                        try:
+                            child_proc.terminate()
+                            child_proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                        if child_proc.poll() is None:
+                            try:
+                                child_proc.kill()
+                                child_proc.wait(timeout=1.0)
+                            except Exception:
+                                pass
+                    return
+
+        watchdog_thread = threading.Thread(
+            target=_manifest_watchdog, name="agy2codex-manifest-watchdog", daemon=True
+        )
+        watchdog_thread.start()
 
         last_flush_monotonic = 0.0
         last_discover_monotonic = 0.0
@@ -1682,11 +3988,13 @@ def run_supervisor(
         discovered_work_dir: Optional[str] = None
         stream_error: Optional[str] = None
         last_agent_message_text: Optional[str] = None
+        turn_failed = False
+        current_phase: Optional[str] = None
         dirty_tool = False
 
         def _maybe_discover_workdir(force: bool = False) -> bool:
             nonlocal discovered_work_dir, last_discover_monotonic, discover_attempts
-            if discovered_work_dir is not None or not seen_thread_id:
+            if managed_worktree or discovered_work_dir is not None or not seen_thread_id:
                 return False
             now_m = time.monotonic()
             if not force:
@@ -1717,14 +4025,18 @@ def run_supervisor(
             tid_snap = seen_thread_id
             wd_snap = discovered_work_dir
             tool_snap = last_tool
+            phase_snap = current_phase
+            timings_snap = dict(timings)
 
             def _apply(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                    return None
                 changed = False
                 if tid_snap and not disk.get("childThreadId"):
                     disk["childThreadId"] = tid_snap
                     disk["takeoverCommand"] = build_takeover_command(tid_snap)
                     changed = True
-                if wd_snap and disk.get("workDir") != wd_snap:
+                if wd_snap and not disk.get("managedWorktree") and disk.get("workDir") != wd_snap:
                     disk["workDir"] = wd_snap
                     changed = True
                 if disk.get("state") in PROTECTED_EXTERNAL_STATES:
@@ -1732,6 +4044,9 @@ def run_supervisor(
                     return disk if changed else None
                 if tool_snap is not None:
                     disk["lastTool"] = tool_snap
+                if phase_snap is not None:
+                    disk["phase"] = phase_snap
+                disk["timings"] = timings_snap
                 disk["lastEventAt"] = ts
                 if disk.get("state") == "starting":
                     disk["state"] = "running"
@@ -1761,6 +4076,9 @@ def run_supervisor(
                 if not isinstance(event, dict):
                     continue
 
+                if timings["firstEventAt"] is None:
+                    timings["firstEventAt"] = now_iso()
+
                 tid = extract_thread_id_from_event(event)
                 immediate = False
                 if tid and tid != seen_thread_id:
@@ -1778,7 +4096,17 @@ def run_supervisor(
                 if err:
                     stream_error = err
 
-                if event.get("type") == "item.completed":
+                etype = event.get("type")
+                if etype == "turn.failed":
+                    turn_failed = True
+                elif etype == "turn.completed":
+                    if timings["turnCompletedAt"] is None:
+                        timings["turnCompletedAt"] = now_iso()
+                    # Keep state == "running" and publish additive phase="finalizing";
+                    # continue draining stdout to EOF and wait for child exit before finalizing.
+                    current_phase = "finalizing"
+                    immediate = True
+                elif etype == "item.completed":
                     item = event.get("item")
                     if isinstance(item, dict) and item.get("type") == "agent_message":
                         txt = item.get("text")
@@ -1790,46 +4118,69 @@ def run_supervisor(
                 elif dirty_tool:
                     _flush_progress(force=False)
 
+        timings["stdoutEofAt"] = now_iso()
         exit_code = child_proc.wait()
+        timings["processExitedAt"] = now_iso()
         stderr_fh.close()
 
-        # Validate result.json (or fallback to last agent_message JSON if -o wasn't flushed)
-        valid_result, parsed_result, result_err = load_and_validate_result_file(result_file)
-        if not valid_result and last_agent_message_text:
-            try:
-                candidate = json.loads(last_agent_message_text)
-                ok_cand, parsed_cand, _ = validate_result_payload(candidate)
-                if ok_cand and parsed_cand is not None:
-                    atomic_write_json(result_file, parsed_cand)
-                    valid_result, parsed_result, result_err = True, parsed_cand, None
-            except ValueError:
-                pass
+        # Post-exit result resolution: never pre-write -o or latest_result_file before exit
+        # and before verifying fence + PROTECTED_EXTERNAL_STATES under manifest lock.
+        valid_result = False
+        parsed_result: Optional[Dict[str, Any]] = None
+        result_err: Optional[str] = None
+        used_fallback_result = False
 
-        if valid_result and parsed_result is not None:
-            atomic_write_json(latest_result_file, parsed_result)
+        if exit_code == 0 and not turn_failed:
+            valid_result, parsed_result, result_err = load_and_validate_result_file(result_file)
+            if not valid_result and last_agent_message_text:
+                try:
+                    candidate = json.loads(last_agent_message_text)
+                    ok_cand, parsed_cand, cand_err = validate_result_payload(candidate)
+                    if ok_cand and parsed_cand is not None:
+                        valid_result, parsed_result, result_err = True, parsed_cand, None
+                        used_fallback_result = True
+                    elif cand_err and result_err:
+                        result_err = f"{result_err}; fallback agent_message invalid: {cand_err}"
+                except ValueError as exc:
+                    if result_err:
+                        result_err = f"{result_err}; fallback agent_message not valid JSON: {exc}"
 
         _maybe_discover_workdir(force=True)
         final_ts = now_iso()
+        timings["finalizedAt"] = final_ts
+        commit_fenced_out = False
 
         def _finalize(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            nonlocal commit_fenced_out
+            if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                commit_fenced_out = True
+                return None
+
             if seen_thread_id and not disk.get("childThreadId"):
                 disk["childThreadId"] = seen_thread_id
                 disk["takeoverCommand"] = build_takeover_command(seen_thread_id)
-            if discovered_work_dir and disk.get("workDir") != discovered_work_dir:
+            if discovered_work_dir and not disk.get("managedWorktree") and disk.get("workDir") != discovered_work_dir:
                 disk["workDir"] = discovered_work_dir
             if last_tool is not None:
                 disk["lastTool"] = last_tool
+            disk["timings"] = dict(timings)
+            disk["phase"] = None
 
-            # CRITICAL RACE GUARD: NEVER overwrite human_takeover or cancelled!
+            # CRITICAL RACE GUARD: NEVER overwrite human_takeover or cancelled,
+            # and NEVER publish latest_result_file when externally stopped!
             if disk.get("state") in PROTECTED_EXTERNAL_STATES:
                 if not disk.get("endedAt"):
                     disk["endedAt"] = final_ts
                 return disk
 
-            if valid_result and parsed_result is not None and exit_code >= 0:
+            if valid_result and parsed_result is not None and exit_code == 0 and not turn_failed and not manifest_disappeared.is_set():
+                if used_fallback_result:
+                    atomic_write_json(result_file, parsed_result)
+                atomic_write_json(latest_result_file, parsed_result)
                 r_status = parsed_result["status"]
                 disk["state"] = r_status
                 disk["resultPath"] = str(result_file)
+                disk["committedResultRunId"] = run_id
                 if r_status in ("blocked", "failed"):
                     disk["errorSummary"] = (
                         parsed_result.get("blocker_reason")
@@ -1841,11 +4192,26 @@ def run_supervisor(
                     disk["errorSummary"] = None
             else:
                 disk["state"] = "failed"
+                disk["committedResultRunId"] = None
                 if exit_code < 0:
                     sig_num = -exit_code
                     disk["errorSummary"] = (
                         stream_error
                         or f"Codex terminated by signal {sig_num}"
+                    )
+                elif turn_failed:
+                    tail_err = _read_tail_error(stderr_file)
+                    disk["errorSummary"] = (
+                        stream_error
+                        or tail_err
+                        or "Codex reported turn.failed"
+                    )
+                elif exit_code != 0:
+                    tail_err = _read_tail_error(stderr_file)
+                    disk["errorSummary"] = (
+                        stream_error
+                        or tail_err
+                        or f"Codex exited with non-zero code {exit_code}"
                     )
                 else:
                     tail_err = _read_tail_error(stderr_file)
@@ -1853,7 +4219,7 @@ def run_supervisor(
                         stream_error
                         or tail_err
                         or result_err
-                        or f"Codex exited with code {exit_code} without valid result.json"
+                        or "Codex exited without valid result.json"
                     )
 
             disk["endedAt"] = final_ts
@@ -1861,32 +4227,45 @@ def run_supervisor(
             return disk
 
         update_manifest_locked(delegations_dir, job_id, _finalize)
+        if not commit_fenced_out:
+            try:
+                atomic_write_json(
+                    timings_file,
+                    {
+                        "jobId": job_id,
+                        "round": round_num,
+                        "runId": run_id,
+                        "exitCode": exit_code,
+                        **timings,
+                    },
+                )
+            except OSError:
+                pass
         finalized = True
         return 0
     except Exception as exc:
         if child_proc is not None and child_proc.poll() is None:
-            terminate_pid_gracefully(
-                child_proc.pid,
-                first_sig=signal.SIGTERM,
-                wait_seconds=1.0,
-                fallback_sig=signal.SIGKILL,
-                fallback_wait=0.5,
+            _reap_unregistered_child_proc(
+                child_proc, expected_start_time=c_start_time
             )
-            try:
-                child_proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
         if not finalized:
             err_msg = _truncate(f"Supervisor unexpected error: {exc}", 240)
+            err_ts = now_iso()
+            timings["finalizedAt"] = err_ts
 
             def _fail_unexpected(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                    return None
+                disk["phase"] = None
+                disk["timings"] = dict(timings)
                 if disk.get("state") in PROTECTED_EXTERNAL_STATES:
                     if not disk.get("endedAt"):
-                        disk["endedAt"] = now_iso()
+                        disk["endedAt"] = err_ts
                     return disk
                 disk["state"] = "failed"
-                disk["endedAt"] = now_iso()
-                disk["lastEventAt"] = disk["endedAt"]
+                disk["committedResultRunId"] = None
+                disk["endedAt"] = err_ts
+                disk["lastEventAt"] = err_ts
                 if not disk.get("errorSummary"):
                     disk["errorSummary"] = err_msg
                 return disk
@@ -1895,20 +4274,32 @@ def run_supervisor(
                 update_manifest_locked(delegations_dir, job_id, _fail_unexpected)
             except Exception:
                 pass
+            try:
+                atomic_write_json(
+                    timings_file,
+                    {
+                        "jobId": job_id,
+                        "round": round_num,
+                        "runId": run_id,
+                        "exitCode": child_proc.returncode if child_proc is not None else None,
+                        **timings,
+                    },
+                )
+            except OSError:
+                pass
         return 1
     finally:
+        watchdog_stop.set()
+        if watchdog_thread is not None and watchdog_thread.is_alive():
+            watchdog_thread.join(timeout=1.0)
+        child_still_running = False
         if child_proc is not None and child_proc.poll() is None:
-            terminate_pid_gracefully(
-                child_proc.pid,
-                first_sig=signal.SIGTERM,
-                wait_seconds=1.0,
-                fallback_sig=signal.SIGKILL,
-                fallback_wait=0.5,
+            reaped = _reap_unregistered_child_proc(
+                child_proc, expected_start_time=c_start_time
             )
-            try:
-                child_proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
+            child_still_running = (not reaped) or (
+                child_proc.poll() is None and _is_pid_alive_or_unknown(child_proc.pid, c_start_time)
+            )
         if child_proc is not None and child_proc.stdout is not None:
             try:
                 child_proc.stdout.close()
@@ -1918,9 +4309,15 @@ def run_supervisor(
             stderr_fh.close()
         except OSError:
             pass
-        if not is_worktree:
+        if not is_worktree and not child_still_running:
             try:
-                release_repo_lock(delegations_dir, repo_root, job_id)
+                release_repo_lock(
+                    delegations_dir,
+                    repo_root,
+                    job_id,
+                    expected_round=round_num,
+                    expected_run_id=run_id,
+                )
             except Exception:
                 pass
 
@@ -1933,6 +4330,8 @@ def spawn_detached_supervisor(
 ) -> int:
     job_dir = job_dir_for(delegations_dir, job_id)
     sup_log = job_dir / "supervisor.log"
+    cmd_spec = read_json_file(cmd_json_path) or {}
+    run_id = cmd_spec.get("runId")
     sup_argv = [
         sys.executable,
         str(Path(__file__).resolve()),
@@ -1946,6 +4345,8 @@ def spawn_detached_supervisor(
         "--cmd-json",
         str(cmd_json_path),
     ]
+    if isinstance(run_id, str) and run_id:
+        sup_argv.extend(["--run-id", run_id])
     with sup_log.open("ab") as log_fh:
         proc = subprocess.Popen(
             sup_argv,
@@ -2054,9 +4455,14 @@ def cmd_models(args: argparse.Namespace) -> int:
         payload = {
             "codexBin": info["codexBin"],
             "codexHome": info["codexHome"],
+            "defaultBackend": info["defaultBackend"],
+            "supportedBackends": info["supportedBackends"],
             "defaultModel": info["defaultModel"],
             "codexConfigModel": info["codexConfigModel"],
             "defaultEffort": info["defaultEffort"],
+            "codexConfigEffort": info["codexConfigEffort"],
+            "defaultEffortSource": info["defaultEffortSource"],
+            "defaultEffortOverride": info["defaultEffortOverride"],
             "defaultServiceTier": info["defaultServiceTier"],
             "codexConfigServiceTier": info["codexConfigServiceTier"],
             "aliases": info["aliases"],
@@ -2065,10 +4471,25 @@ def cmd_models(args: argparse.Namespace) -> int:
         _emit_json(payload)
         return 0
 
+    effort_suffix = ""
+    if info["defaultEffortOverride"]:
+        effort_suffix = (
+            f" (source: {info['defaultEffortSource']}, "
+            f"override: {info['defaultEffortOverride']})"
+        )
+    elif info["defaultEffortSource"]:
+        effort_suffix = f" (source: {info['defaultEffortSource']})"
+
     print(f"Codex binary        : {info['codexBin'] or '(not found)'}")
+    print(
+        f"Default backend     : {info['defaultBackend']} "
+        f"(supported: {', '.join(info['supportedBackends'])})"
+    )
     print(f"Default model       : {info['defaultModel'] or '(unset)'}")
     print(f"Codex config model  : {info['codexConfigModel'] or '(unset)'}")
-    print(f"Default effort      : {info['defaultEffort'] or '(unset)'}")
+    print(f"Default effort      : {info['defaultEffort'] or '(unset)'}{effort_suffix}")
+    if info["defaultEffortOverride"]:
+        print(f"Codex config effort : {info['codexConfigEffort'] or '(unset)'}")
     print(f"Default service tier: {info['defaultServiceTier'] or '(unset)'}")
     print(f"Codex config tier   : {info['codexConfigServiceTier'] or '(unset)'}")
     print("")
@@ -2089,8 +4510,57 @@ def cmd_models(args: argparse.Namespace) -> int:
 
 
 def cmd_start(args: argparse.Namespace) -> int:
+    try:
+        backend = resolve_backend(getattr(args, "backend", None), strict=True)
+    except ValueError as exc:
+        return _error_json("invalid_argument", str(exc))
+
+    raw_app_server_url = getattr(args, "app_server_url", None)
+    raw_disable_plugins = getattr(args, "disable_plugin", None)
+
+    if backend == "exec":
+        if raw_app_server_url is not None:
+            return _error_json(
+                "unsupported_option",
+                "--app-server-url is only supported with --backend app-server.",
+                exit_code=2,
+            )
+        if raw_disable_plugins is not None:
+            return _error_json(
+                "unsupported_option",
+                "--disable-plugin is only supported with --backend app-server.",
+                exit_code=2,
+            )
+
+    try:
+        validated_url = validate_app_server_url(raw_app_server_url)
+    except ValueError as exc:
+        return _error_json("invalid_argument", str(exc), exit_code=2)
+
+    disabled_plugins: Optional[List[str]]
+    if raw_disable_plugins is None:
+        disabled_plugins = None
+    else:
+        try:
+            disabled_plugins = normalize_disabled_plugins(raw_disable_plugins, strict=True)
+        except ValueError as exc:
+            return _error_json("invalid_arguments", str(exc), exit_code=2)
+
+    try:
+        start_wait_sec = _validate_finite_float("--start-wait", args.start_wait, min_value=0.0)
+    except ValueError as exc:
+        return _error_json("invalid_argument", str(exc), exit_code=2)
+
+    custom_app_server_url: Optional[str] = (
+        validated_url if (validated_url and validated_url != "stdio://") else None
+    )
+    needs_codex_bin = not (
+        backend == "app-server"
+        and custom_app_server_url is not None
+        and custom_app_server_url.startswith("unix://")
+    )
     codex_bin = resolve_codex_bin()
-    if not codex_bin:
+    if needs_codex_bin and not codex_bin:
         return _error_json(
             "codex_not_found",
             "Could not find codex binary via $CODEX_BIN, PATH, or ChatGPT.app fallback.",
@@ -2104,9 +4574,13 @@ def cmd_start(args: argparse.Namespace) -> int:
     spec_chunks: List[str] = []
     if args.spec:
         sp = Path(os.path.expanduser(args.spec)).resolve()
-        if not sp.is_file():
-            return _error_json("spec_not_found", f"Spec file does not exist: {args.spec}")
-        spec_chunks.append(sp.read_text(encoding="utf-8").strip())
+        spec_text, spec_err = read_text_file_safe(
+            sp, label="Spec file", not_found_code="spec_not_found"
+        )
+        if spec_err is not None or spec_text is None:
+            err_code, err_msg = spec_err or ("file_read_error", f"Could not read spec file: {args.spec}")
+            return _error_json(err_code, err_msg)
+        spec_chunks.append(spec_text.strip())
     if args.prompt:
         spec_chunks.append(args.prompt.strip())
     if not spec_chunks:
@@ -2139,11 +4613,33 @@ def cmd_start(args: argparse.Namespace) -> int:
     job_id = f"cdx-{ts_slug}-{uuid.uuid4().hex[:6]}"
     job_dir = job_dir_for(delegations_dir, job_id)
     mpath = manifest_path_for(delegations_dir, job_id)
+    round_num = 1
+    run_id = generate_run_id(round_num)
+    managed_worktree = False
+
+    # Create managed detached Git worktree for app-server --worktree
+    if backend == "app-server" and args.worktree:
+        try:
+            wt_path = app_server_backend.create_managed_worktree(
+                repo_root, delegations_dir, job_id
+            )
+        except (app_server_backend.WorktreeError, ValueError) as exc:
+            return _error_json("worktree_failed", str(exc))
+        work_dir = str(wt_path)
+        managed_worktree = True
 
     # Acquire repo-scoped single-writer lock unless --worktree
     if not args.worktree:
         try:
-            acquire_repo_lock(delegations_dir, repo_root, job_id)
+            acquire_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                round_num=round_num,
+                run_id=run_id,
+                backend=backend,
+                app_server_url=custom_app_server_url,
+            )
         except RepoLockError as exc:
             return _error_json(
                 "repo_locked",
@@ -2153,51 +4649,92 @@ def cmd_start(args: argparse.Namespace) -> int:
                 repoRoot=exc.repo_root,
             )
 
+    manifest_written = False
+    spawned = False
+    sup_pid: Optional[int] = None
+    manifest: Dict[str, Any] = {}
     try:
         job_dir.mkdir(parents=True, exist_ok=True)
         schema_path = _ensure_schema_in_job_dir(job_dir)
-        round_num = 1
         prompt_file = job_dir / f"round-{round_num}-prompt.md"
         result_file = job_dir / f"round-{round_num}-result.json"
         events_file = job_dir / f"round-{round_num}-events.jsonl"
+        stream_file = job_dir / "stream.jsonl"
         stderr_file = job_dir / f"round-{round_num}-stderr.log"
+        timings_file = job_dir / f"round-{round_num}-timings.json"
         cmd_json_path = job_dir / f"round-{round_num}-cmd.json"
 
         full_prompt = f"{user_prompt}\n\n{PROTOCOL_FOOTER_START}\n"
         atomic_write_text(prompt_file, full_prompt)
 
-        argv = build_codex_exec_cmd(
-            codex_bin=codex_bin,
-            work_dir=work_dir,
-            mode=args.mode,
-            schema_path=schema_path,
-            result_path=result_file,
-            cli_model=model_res["cliModel"],
-            cli_effort=model_res["cliEffort"],
-            worktree=bool(args.worktree),
-            is_git_repo=is_git,
-            images=images,
-            cli_service_tier=tier_res["cliServiceTier"],
-        )
+        argv: List[str] = []
+        if backend == "exec":
+            assert codex_bin is not None
+            argv = build_codex_exec_cmd(
+                codex_bin=codex_bin,
+                work_dir=work_dir,
+                mode=args.mode,
+                schema_path=schema_path,
+                result_path=result_file,
+                cli_model=model_res["cliModel"],
+                cli_effort=model_res["cliEffort"],
+                worktree=bool(args.worktree),
+                is_git_repo=is_git,
+                images=images,
+                cli_service_tier=tier_res["cliServiceTier"],
+            )
+
         atomic_write_json(
             cmd_json_path,
             {
+                "backend": backend,
                 "argv": argv,
+                "codexBin": codex_bin,
+                "appServerUrl": custom_app_server_url or "stdio://",
+                "disabledPluginIds": disabled_plugins,
                 "cwd": work_dir,
+                "workDir": work_dir,
+                "model": model_res["cliModel"],
+                "effort": model_res["cliEffort"],
+                "serviceTier": tier_res["cliServiceTier"],
+                "mode": args.mode,
                 "promptFile": str(prompt_file),
                 "resultFile": str(result_file),
                 "eventsFile": str(events_file),
+                "streamFile": str(stream_file),
                 "stderrFile": str(stderr_file),
+                "schemaFile": str(schema_path),
+                "timingsFile": str(timings_file),
+                "images": list(images),
+                "resumeThreadId": None,
                 "repoRoot": repo_root,
                 "isWorktree": bool(args.worktree),
+                "managedWorktree": managed_worktree,
                 "isResume": False,
+                "round": round_num,
+                "runId": run_id,
             },
         )
 
         started_iso = now_iso()
-        manifest: Dict[str, Any] = {
+        launcher_pid = os.getpid()
+        launcher_start_time = _get_pid_start_time(launcher_pid)
+        manifest = {
             "schemaVersion": SCHEMA_VERSION,
             "harness": HARNESS_NAME,
+            "backend": backend,
+            "appServerUrl": custom_app_server_url,
+            "disabledPluginIds": disabled_plugins,
+            "activeTurnId": None,
+            "lastTurnId": None,
+            "lastTurnRunId": None,
+            "remoteTurnConfirmedTerminal": None,
+            "remoteTurnSubmitUncertain": False,
+            "preSubmitTurnIds": None,
+            "stopPending": False,
+            "stopPendingRunId": None,
+            "controlSocketPath": None,
+            "controlSocketStat": None,
             "jobId": job_id,
             "parentConversationId": parent_id,
             "rootConversationId": root_id,
@@ -2206,10 +4743,15 @@ def cmd_start(args: argparse.Namespace) -> int:
             "childSource": "codex",
             "childThreadId": None,
             "childPid": None,
+            "childPidStartTime": None,
             "supervisorPid": None,
+            "supervisorPidStartTime": None,
+            "launcherPid": launcher_pid,
+            "launcherPidStartTime": launcher_start_time,
             "repoRoot": repo_root,
             "workDir": work_dir,
             "isWorktree": bool(args.worktree),
+            "managedWorktree": managed_worktree,
             "baseCommit": base_commit,
             "title": _derive_title(args.title, user_prompt),
             "model": model_res["effectiveModel"],
@@ -2220,8 +4762,13 @@ def cmd_start(args: argparse.Namespace) -> int:
             "explicitServiceTier": tier_res["cliServiceTier"],
             "mode": args.mode,
             "round": round_num,
+            "runId": run_id,
+            "committedResultRunId": None,
             "maxRounds": args.max_rounds,
             "state": "starting",
+            "phase": None,
+            "timings": None,
+            "tokenUsage": None,
             "lastTool": None,
             "lastEventAt": started_iso,
             "startedAt": started_iso,
@@ -2232,23 +4779,89 @@ def cmd_start(args: argparse.Namespace) -> int:
             "resultPath": str(result_file),
         }
         atomic_write_json(mpath, manifest)
+        manifest_written = True
+
+        pre_sup_disk = read_manifest_locked(delegations_dir, job_id)
+        if (
+            pre_sup_disk is None
+            or not _manifest_matches_fence(pre_sup_disk, job_id, round_num, run_id)
+            or pre_sup_disk.get("state") != "starting"
+        ):
+            latest = pre_sup_disk or manifest
+            out = dict(latest)
+            out["manifestPath"] = str(mpath)
+            _emit_json(out)
+            return 1 if latest.get("state") == "failed" else 0
 
         sup_pid = spawn_detached_supervisor(delegations_dir, job_id, round_num, cmd_json_path)
+        spawned = True
+    except Exception as exc:
+        if not spawned:
+            if manifest_written:
+                fail_ts = now_iso()
 
-        def _set_sup(disk: Dict[str, Any]) -> Dict[str, Any]:
+                def _rollback_start(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                    if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                        return None
+                    if disk.get("state") != "starting" or disk.get("state") in PROTECTED_EXTERNAL_STATES:
+                        return None
+                    disk["state"] = "failed"
+                    disk["phase"] = None
+                    disk["committedResultRunId"] = None
+                    disk["endedAt"] = fail_ts
+                    disk["lastEventAt"] = fail_ts
+                    disk["errorSummary"] = f"Failed to initialize job: {exc}"
+                    return disk
+
+                try:
+                    update_manifest_locked(delegations_dir, job_id, _rollback_start)
+                except Exception:
+                    pass
+            if managed_worktree:
+                try:
+                    app_server_backend.remove_managed_worktree(
+                        repo_root, delegations_dir, job_id, work_dir, force=False
+                    )
+                except Exception:
+                    pass
+            if not args.worktree:
+                release_repo_lock(
+                    delegations_dir,
+                    repo_root,
+                    job_id,
+                    expected_round=round_num,
+                    expected_run_id=run_id,
+                )
+        return _error_json("start_failed", f"Failed to initialize job: {exc}")
+
+    # Post-spawn bookkeeping: NEVER release repo lock or remove managed worktree once
+    # supervisor is spawned — supervisor now owns lifecycle cleanup.
+    try:
+        sup_start_time = _get_pid_start_time(sup_pid)
+
+        def _set_sup(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            if not _manifest_matches_fence(disk, job_id, round_num, run_id):
+                return None
             disk["supervisorPid"] = sup_pid
+            disk["supervisorPidStartTime"] = sup_start_time
             return disk
 
         update_manifest_locked(delegations_dir, job_id, _set_sup)
         if not args.worktree:
-            update_repo_lock_pids(delegations_dir, repo_root, job_id, supervisor_pid=sup_pid)
-    except Exception as exc:
-        if not args.worktree:
-            release_repo_lock(delegations_dir, repo_root, job_id)
-        return _error_json("start_failed", f"Failed to initialize job: {exc}")
+            update_repo_lock_pids(
+                delegations_dir,
+                repo_root,
+                job_id,
+                supervisor_pid=sup_pid,
+                supervisor_pid_start_time=sup_start_time,
+                expected_round=round_num,
+                expected_run_id=run_id,
+            )
+    except Exception:
+        pass
 
-    # Wait briefly (~5-10s max) for thread.started / childPid (and worktree cwd if --worktree)
-    deadline = time.monotonic() + max(0.5, float(args.start_wait))
+    # Wait briefly (~5-10s max) for thread.started / childPid (and turnId for app-server, or worktree cwd for exec --worktree)
+    deadline = time.monotonic() + max(0.5, start_wait_sec)
     latest = read_json_file(mpath) or manifest
     tid_seen_at: Optional[float] = None
     while time.monotonic() < deadline:
@@ -2256,34 +4869,48 @@ def cmd_start(args: argparse.Namespace) -> int:
         if latest.get("state") in TERMINAL_STATES:
             break
         if latest.get("childThreadId"):
-            if not args.worktree:
+            if backend == "app-server":
+                if latest.get("activeTurnId"):
+                    break
+                if tid_seen_at is None:
+                    tid_seen_at = time.monotonic()
+                elif (time.monotonic() - tid_seen_at) >= 1.0:
+                    break
+            elif not args.worktree:
                 break
-            latest = sync_session_workdir(
-                delegations_dir, job_id, latest, allow_full_scan=False
-            )
-            if latest.get("workDir") and os.path.realpath(str(latest["workDir"])) != os.path.realpath(work_dir):
-                break
-            if tid_seen_at is None:
-                tid_seen_at = time.monotonic()
-            elif (time.monotonic() - tid_seen_at) >= 0.6:
-                break
+            else:
+                latest = sync_session_workdir(
+                    delegations_dir, job_id, latest, allow_full_scan=False
+                )
+                if latest.get("workDir") and os.path.realpath(str(latest["workDir"])) != os.path.realpath(work_dir):
+                    break
+                if tid_seen_at is None:
+                    tid_seen_at = time.monotonic()
+                elif (time.monotonic() - tid_seen_at) >= 0.6:
+                    break
         time.sleep(0.05)
 
     out = {
         "jobId": latest["jobId"],
         "harness": latest.get("harness", HARNESS_NAME),
+        "backend": latest.get("backend", backend),
         "state": latest["state"],
         "childThreadId": latest.get("childThreadId"),
         "childPid": latest.get("childPid"),
         "supervisorPid": latest.get("supervisorPid"),
+        "activeTurnId": latest.get("activeTurnId"),
+        "controlSocketPath": latest.get("controlSocketPath"),
         "repoRoot": latest.get("repoRoot"),
         "workDir": latest.get("workDir"),
         "isWorktree": latest.get("isWorktree"),
+        "managedWorktree": latest.get("managedWorktree", False),
         "model": latest.get("model"),
         "effort": latest.get("effort"),
         "serviceTier": latest.get("serviceTier"),
         "mode": latest.get("mode"),
         "round": latest.get("round"),
+        "runId": latest.get("runId"),
+        "disabledPluginIds": latest.get("disabledPluginIds"),
         "manifestPath": str(mpath),
         "jobDir": str(job_dir),
         "takeoverCommand": latest.get("takeoverCommand"),
@@ -2304,9 +4931,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         return _error_json("job_not_found", f"Job not found: {args.job_id}")
     m = sync_session_workdir(delegations_dir, args.job_id, m)
     payload = dict(m)
-    payload["alive"] = bool(
-        is_pid_alive(m.get("supervisorPid")) or is_pid_alive(m.get("childPid"))
-    )
+    payload["alive"] = _is_manifest_process_alive(m)
     payload["manifestPath"] = str(manifest_path_for(delegations_dir, args.job_id))
     _emit_json(payload)
     return 0
@@ -2334,9 +4959,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                 ):
                     continue
             item = dict(m)
-            item["alive"] = bool(
-                is_pid_alive(m.get("supervisorPid")) or is_pid_alive(m.get("childPid"))
-            )
+            item["alive"] = _is_manifest_process_alive(m)
             jobs.append(item)
 
     jobs.sort(key=lambda x: str(x.get("startedAt") or ""), reverse=True)
@@ -2344,22 +4967,67 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_wait_heartbeat(
+    job_id: str, manifest: Dict[str, Any], wait_started_m: float
+) -> str:
+    state = manifest.get("state") or "unknown"
+    phase = manifest.get("phase")
+    rnd = manifest.get("round")
+    last_tool = manifest.get("lastTool")
+    started_dt = parse_iso(manifest.get("startedAt"))
+    if started_dt is not None:
+        elapsed_s = max(0, int((now_utc() - started_dt).total_seconds()))
+    else:
+        elapsed_s = max(0, int(time.monotonic() - wait_started_m))
+    parts = [f"[agy2codex] job={job_id}", f"state={state}"]
+    if phase:
+        parts.append(f"phase={phase}")
+    if rnd is not None:
+        parts.append(f"round={rnd}")
+    parts.append(f"elapsed={elapsed_s}s")
+    if last_tool:
+        parts.append(f"lastTool={_truncate(str(last_tool), 48)}")
+    return " ".join(parts)
+
+
 def cmd_wait(args: argparse.Namespace) -> int:
     try:
         validate_job_id(args.job_id)
     except ValueError as exc:
         return _error_json("invalid_job_id", str(exc))
+    try:
+        timeout_sec = _validate_finite_float("--timeout", args.timeout, min_value=0.0)
+        poll_interval_raw = _validate_finite_float(
+            "--poll-interval", args.poll_interval, min_value=0.0, allow_zero=False
+        )
+        heartbeat_raw = _validate_finite_float(
+            "--heartbeat", getattr(args, "heartbeat", 0.0), min_value=0.0
+        )
+    except ValueError as exc:
+        return _error_json("invalid_argument", str(exc), exit_code=2)
+
     delegations_dir = get_delegations_dir()
     m = reconcile_manifest_liveness(delegations_dir, args.job_id)
     if m is None:
         return _error_json("job_not_found", f"Job not found: {args.job_id}")
 
-    timeout_sec = max(0.0, float(args.timeout))
-    poll_interval = max(0.05, float(args.poll_interval))
-    deadline = time.monotonic() + timeout_sec
+    poll_interval = max(0.05, poll_interval_raw)
+    eff_heartbeat = max(0.1, heartbeat_raw) if heartbeat_raw > 0.0 else 0.0
+    sleep_interval = (
+        min(poll_interval, eff_heartbeat) if eff_heartbeat > 0.0 else poll_interval
+    )
+    wait_start_m = time.monotonic()
+    deadline = wait_start_m + timeout_sec
+    next_heartbeat_at = wait_start_m + eff_heartbeat if eff_heartbeat > 0.0 else 0.0
 
     while m.get("state") not in TERMINAL_STATES:
-        if time.monotonic() >= deadline:
+        now_m = time.monotonic()
+        if eff_heartbeat > 0.0 and now_m >= next_heartbeat_at:
+            sys.stderr.write(_format_wait_heartbeat(args.job_id, m, wait_start_m) + "\n")
+            sys.stderr.flush()
+            next_heartbeat_at = now_m + eff_heartbeat
+        remaining = deadline - now_m
+        if remaining <= 0.0:
             _emit_json(
                 {
                     "ok": False,
@@ -2370,17 +5038,51 @@ def cmd_wait(args: argparse.Namespace) -> int:
                 }
             )
             return 124
-        time.sleep(poll_interval)
+        sleep_s = min(sleep_interval, remaining)
+        if eff_heartbeat > 0.0:
+            until_hb = next_heartbeat_at - now_m
+            if until_hb > 0.0:
+                sleep_s = min(sleep_s, until_hb)
+        if sleep_s > 0.0:
+            time.sleep(sleep_s)
         m = reconcile_manifest_liveness(delegations_dir, args.job_id) or m
 
     m = sync_session_workdir(delegations_dir, args.job_id, m)
     state = str(m.get("state"))
     result_data: Optional[Dict[str, Any]] = None
+    committed_run_id = m.get("committedResultRunId")
+    manifest_run_id = m.get("runId")
     rpath_str = m.get("resultPath")
-    if isinstance(rpath_str, str) and rpath_str:
-        ok, parsed, _ = load_and_validate_result_file(Path(rpath_str))
-        if ok:
-            result_data = parsed
+    is_legacy_v1 = ("runId" not in m) and ("committedResultRunId" not in m)
+    if state in VALID_RESULT_STATUSES and isinstance(rpath_str, str) and rpath_str:
+        if (
+            not is_legacy_v1
+            and isinstance(committed_run_id, str)
+            and committed_run_id
+            and committed_run_id == manifest_run_id
+        ):
+            ok, parsed, _ = load_and_validate_result_file(Path(rpath_str))
+            if ok and parsed is not None and parsed.get("status") == state:
+                result_data = parsed
+        elif is_legacy_v1:
+            ok, parsed, _ = load_and_validate_result_file(Path(rpath_str))
+            if ok and parsed is not None and parsed.get("status") == state:
+                job_dir_str = m.get("jobDir")
+                jdir = (
+                    Path(job_dir_str)
+                    if isinstance(job_dir_str, str) and job_dir_str
+                    else job_dir_for(delegations_dir, args.job_id)
+                )
+                latest_rpath = jdir / "result.json"
+                if latest_rpath.exists() or latest_rpath.is_symlink():
+                    ok_latest, parsed_latest, _ = load_and_validate_result_file(latest_rpath)
+                    if (
+                        ok_latest
+                        and parsed_latest is not None
+                        and parsed_latest.get("status") == state
+                        and parsed_latest == parsed
+                    ):
+                        result_data = parsed
 
     work_dir = str(m.get("workDir") or "")
     base_commit = m.get("baseCommit")
@@ -2416,12 +5118,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
         validate_job_id(args.job_id)
     except ValueError as exc:
         return _error_json("invalid_job_id", str(exc))
-    codex_bin = resolve_codex_bin()
-    if not codex_bin:
-        return _error_json(
-            "codex_not_found",
-            "Could not find codex binary via $CODEX_BIN, PATH, or ChatGPT.app fallback.",
-        )
+
+    try:
+        start_wait_sec = _validate_finite_float("--start-wait", args.start_wait, min_value=0.0)
+    except ValueError as exc:
+        return _error_json("invalid_argument", str(exc), exit_code=2)
 
     delegations_dir = get_delegations_dir()
     m = reconcile_manifest_liveness(delegations_dir, args.job_id)
@@ -2448,28 +5149,187 @@ def cmd_resume(args: argparse.Namespace) -> int:
             f"Job '{args.job_id}' has no childThreadId to resume.",
         )
 
+    # Block resume if a previous cancel/takeover left stopPending unconfirmed for this runId
+    if _has_pending_stop(m):
+        if _is_pid_alive_or_unknown(m.get("childPid"), m.get("childPidStartTime")) or _is_pid_alive_or_unknown(
+            m.get("supervisorPid"), m.get("supervisorPidStartTime")
+        ):
+            return _error_json(
+                "stop_pending_unconfirmed",
+                (
+                    f"Job '{args.job_id}' has an unconfirmed stop for runId={m.get('runId')!r}; "
+                    "original process is still alive or identity unknown. Refusing to resume."
+                ),
+                exit_code=1,
+                jobId=args.job_id,
+                runId=m.get("runId"),
+            )
+        if _is_unix_app_server(m.get("backend"), m.get("appServerUrl")):
+            pending_turn_id = _current_run_turn_id(m)
+            if _is_unix_turn_still_active_or_unknown(
+                m.get("appServerUrl"),
+                thread_id,
+                pending_turn_id,
+                pre_submit_turn_ids=m.get("preSubmitTurnIds"),
+                submit_uncertain=(bool(m.get("remoteTurnSubmitUncertain")) and pending_turn_id is None),
+            ):
+                return _error_json(
+                    "remote_turn_not_confirmed_stopped",
+                    (
+                        f"Job '{args.job_id}' has an unconfirmed remote unix:// turn "
+                        f"(thread={thread_id}, turn={pending_turn_id}); refusing to resume until confirmed stopped."
+                    ),
+                    exit_code=1,
+                    jobId=args.job_id,
+                    threadId=thread_id,
+                    turnId=pending_turn_id,
+                )
+
+    # Block resume if a previous unix:// remote turn was never confirmed stopped
+    if (
+        _is_unix_app_server(m.get("backend"), m.get("appServerUrl"))
+        and (
+            m.get("remoteTurnConfirmedTerminal") is False
+            or bool(m.get("remoteTurnSubmitUncertain"))
+        )
+    ):
+        prev_turn_id = _current_run_turn_id(m)
+        if _is_unix_turn_still_active_or_unknown(
+            m.get("appServerUrl"),
+            thread_id,
+            prev_turn_id,
+            pre_submit_turn_ids=m.get("preSubmitTurnIds"),
+            submit_uncertain=(bool(m.get("remoteTurnSubmitUncertain")) and prev_turn_id is None),
+        ):
+            return _error_json(
+                "remote_turn_not_confirmed_stopped",
+                (
+                    f"Job '{args.job_id}' has an unconfirmed remote unix:// turn "
+                    f"(thread={thread_id}, turn={prev_turn_id}); refusing to resume until confirmed stopped."
+                ),
+                exit_code=1,
+                jobId=args.job_id,
+                threadId=thread_id,
+                turnId=prev_turn_id,
+            )
+
+    if args.message_file is not None and args.spec is not None:
+        return _error_json(
+            "conflicting_arguments",
+            "Cannot combine --message-file and --spec; pass only one.",
+            exit_code=2,
+        )
+
+    message_file_arg = args.message_file if args.message_file is not None else args.spec
     msg_chunks: List[str] = []
-    if args.message_file:
-        mp = Path(os.path.expanduser(args.message_file)).resolve()
-        if not mp.is_file():
-            return _error_json("message_file_not_found", f"Message file not found: {args.message_file}")
-        msg_chunks.append(mp.read_text(encoding="utf-8").strip())
+    if message_file_arg:
+        mp = Path(os.path.expanduser(message_file_arg)).resolve()
+        msg_text, msg_err = read_text_file_safe(
+            mp, label="Message file", not_found_code="message_file_not_found"
+        )
+        if msg_err is not None or msg_text is None:
+            err_code, err_msg = msg_err or (
+                "file_read_error",
+                f"Could not read message file: {message_file_arg}",
+            )
+            return _error_json(err_code, err_msg)
+        msg_chunks.append(msg_text.strip())
     if args.message:
         msg_chunks.append(args.message.strip())
     if not msg_chunks:
-        return _error_json("missing_message", "Either --message or --message-file is required.")
+        return _error_json("missing_message", "Either --message, --message-file, or --spec is required.")
     reply_text = "\n\n".join(c for c in msg_chunks if c)
 
     try:
+        backend = resolve_backend(str(m.get("backend") or LEGACY_MANIFEST_BACKEND), strict=True)
+    except ValueError as exc:
+        return _error_json("invalid_argument", str(exc))
+
+    raw_url_override = getattr(args, "app_server_url", None)
+    clear_plugins = bool(getattr(args, "clear_disabled_plugins", False))
+    cli_plugins = getattr(args, "disable_plugin", None)
+
+    if backend == "exec":
+        if raw_url_override is not None:
+            return _error_json(
+                "unsupported_option",
+                "--app-server-url is only supported with --backend app-server.",
+                exit_code=2,
+            )
+        if cli_plugins is not None:
+            return _error_json(
+                "unsupported_option",
+                "--disable-plugin is only supported with --backend app-server.",
+                exit_code=2,
+            )
+        if clear_plugins:
+            return _error_json(
+                "unsupported_option",
+                "--clear-disabled-plugins is only supported with --backend app-server.",
+                exit_code=2,
+            )
+
+    if clear_plugins and cli_plugins is not None:
+        return _error_json(
+            "invalid_argument",
+            "Cannot combine --clear-disabled-plugins with --disable-plugin.",
+            exit_code=2,
+        )
+
+    if cli_plugins is not None:
+        try:
+            disabled_plugins: Optional[List[str]] = normalize_disabled_plugins(
+                cli_plugins, strict=True
+            )
+        except ValueError as exc:
+            return _error_json("invalid_arguments", str(exc), exit_code=2)
+    elif clear_plugins:
+        # Explicit empty list -> sends "disabledPluginIds": [] on turn/start!
+        disabled_plugins = []
+    else:
+        prev_plugins = m.get("disabledPluginIds")
+        if isinstance(prev_plugins, list) and len(prev_plugins) > 0:
+            disabled_plugins = normalize_disabled_plugins(prev_plugins)
+        else:
+            disabled_plugins = None
+
+    try:
+        if raw_url_override is not None:
+            validated_url = validate_app_server_url(raw_url_override)
+            custom_app_server_url: Optional[str] = (
+                validated_url if (validated_url and validated_url != "stdio://") else None
+            )
+        else:
+            carried_url = m.get("appServerUrl")
+            custom_app_server_url = (
+                str(carried_url).strip()
+                if isinstance(carried_url, str) and carried_url.strip() and carried_url.strip() != "stdio://"
+                else None
+            )
+
         images = _validate_images(args.image)
         model_switched = args.model is not None
         effort_explicit = args.effort is not None
         req_model = args.model if model_switched else (m.get("explicitModel") or m.get("model"))
-        req_effort = args.effort if effort_explicit else m.get("explicitEffort")
+        if effort_explicit:
+            req_effort = args.effort
+        else:
+            carried_explicit_effort = m.get("explicitEffort")
+            prev_effort = m.get("effort")
+            if isinstance(carried_explicit_effort, str) and carried_explicit_effort.strip():
+                req_effort = carried_explicit_effort
+            elif isinstance(prev_effort, str) and prev_effort.strip():
+                info_now = load_models_info()
+                if prev_effort == info_now["codexConfigEffort"]:
+                    req_effort = "config"
+                else:
+                    req_effort = prev_effort
+            else:
+                req_effort = None
         model_res = resolve_model_and_effort(
             req_model,
             req_effort,
-            clamp_effort_if_unsupported=(model_switched and not effort_explicit),
+            clamp_effort_if_unsupported=(not effort_explicit),
             strict_model=model_switched,
         )
         tier_explicit = bool(args.fast or args.no_fast or args.service_tier is not None)
@@ -2490,16 +5350,55 @@ def cmd_resume(args: argparse.Namespace) -> int:
     except ValueError as exc:
         return _error_json("invalid_argument", str(exc))
 
+    needs_codex_bin = not (
+        backend == "app-server"
+        and custom_app_server_url is not None
+        and custom_app_server_url.startswith("unix://")
+    )
+    codex_bin = resolve_codex_bin()
+    if needs_codex_bin and not codex_bin:
+        return _error_json(
+            "codex_not_found",
+            "Could not find codex binary via $CODEX_BIN, PATH, or ChatGPT.app fallback.",
+        )
+
     m = sync_session_workdir(delegations_dir, args.job_id, m)
     work_dir = str(m.get("workDir") or "")
     repo_root = str(m.get("repoRoot") or work_dir)
     is_worktree = bool(m.get("isWorktree"))
+    managed_worktree = bool(m.get("managedWorktree"))
+    if managed_worktree:
+        wt_ok, wt_reason = app_server_backend.validate_managed_worktree_path(
+            repo_root, delegations_dir, args.job_id, work_dir
+        )
+        if not wt_ok:
+            return _error_json(
+                "invalid_managed_worktree",
+                f"Managed worktree validation failed for job '{args.job_id}': {wt_reason}",
+                exit_code=1,
+                jobId=args.job_id,
+                workDir=work_dir,
+                repoRoot=repo_root,
+                reason=wt_reason,
+            )
     mode = str(m.get("mode") or "yolo")
     is_git, _, _ = detect_git_info(work_dir)
+    prev_round = int(m.get("round") or 1)
+    new_round = prev_round + 1
+    run_id = generate_run_id(new_round)
 
     if not is_worktree:
         try:
-            acquire_repo_lock(delegations_dir, repo_root, args.job_id)
+            acquire_repo_lock(
+                delegations_dir,
+                repo_root,
+                args.job_id,
+                round_num=new_round,
+                run_id=run_id,
+                backend=backend,
+                app_server_url=custom_app_server_url,
+                child_thread_id=thread_id,
+            )
         except RepoLockError as exc:
             return _error_json(
                 "repo_locked",
@@ -2509,55 +5408,74 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 repoRoot=exc.repo_root,
             )
 
+    prep_committed = False
+    spawned = False
+    sup_pid: Optional[int] = None
     try:
         job_dir = job_dir_for(delegations_dir, args.job_id)
-        job_dir.mkdir(parents=True, exist_ok=True)
-        schema_path = _ensure_schema_in_job_dir(job_dir)
-        new_round = int(m.get("round") or 1) + 1
 
         prompt_file = job_dir / f"round-{new_round}-prompt.md"
         result_file = job_dir / f"round-{new_round}-result.json"
         events_file = job_dir / f"round-{new_round}-events.jsonl"
+        stream_file = job_dir / "stream.jsonl"
         stderr_file = job_dir / f"round-{new_round}-stderr.log"
+        timings_file = job_dir / f"round-{new_round}-timings.json"
         cmd_json_path = job_dir / f"round-{new_round}-cmd.json"
 
-        atomic_write_text(prompt_file, f"{reply_text}\n\n{PROTOCOL_FOOTER_RESUME}\n")
-
-        argv = build_codex_resume_cmd(
-            codex_bin=codex_bin,
-            thread_id=thread_id,
-            mode=mode,
-            schema_path=schema_path,
-            result_path=result_file,
-            cli_model=model_res["cliModel"],
-            cli_effort=model_res["cliEffort"],
-            is_git_repo=is_git,
-            images=images,
-            cli_service_tier=tier_res["cliServiceTier"],
-        )
-        atomic_write_json(
-            cmd_json_path,
-            {
-                "argv": argv,
-                "cwd": work_dir,
-                "promptFile": str(prompt_file),
-                "resultFile": str(result_file),
-                "eventsFile": str(events_file),
-                "stderrFile": str(stderr_file),
-                "repoRoot": repo_root,
-                "isWorktree": is_worktree,
-                "isResume": True,
-            },
-        )
-
         resume_ts = now_iso()
+        launcher_pid = os.getpid()
+        launcher_start_time = _get_pid_start_time(launcher_pid)
+        race_error: Optional[Tuple[str, str, int]] = None
 
-        def _prep_resume(disk: Dict[str, Any]) -> Dict[str, Any]:
+        def _prep_resume(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            nonlocal race_error, prep_committed
+            if disk.get("state") in ACTIVE_STATES:
+                race_error = (
+                    "job_still_running",
+                    f"Job '{args.job_id}' is still active (state={disk.get('state')}). Wait or cancel first.",
+                    1,
+                )
+                return None
+            if disk.get("state") == "human_takeover" and not args.force:
+                race_error = (
+                    "human_takeover_active",
+                    f"Job '{args.job_id}' is in human_takeover state. Do not resume while the user has control (pass --force only after explicit handback).",
+                    2,
+                )
+                return None
+            if int(disk.get("round") or 1) != prev_round:
+                race_error = (
+                    "job_still_running",
+                    f"Job '{args.job_id}' round changed concurrently (expected {prev_round}, found {disk.get('round')}).",
+                    1,
+                )
+                return None
             disk["harness"] = HARNESS_NAME
+            disk["backend"] = backend
+            disk["appServerUrl"] = custom_app_server_url
+            disk["disabledPluginIds"] = disabled_plugins
+            disk["activeTurnId"] = None
+            disk["lastTurnId"] = None
+            disk["lastTurnRunId"] = None
+            disk["remoteTurnConfirmedTerminal"] = None
+            disk["remoteTurnSubmitUncertain"] = False
+            disk["preSubmitTurnIds"] = None
+            disk["stopPending"] = False
+            disk["stopPendingRunId"] = None
+            disk["controlSocketPath"] = None
+            disk["controlSocketStat"] = None
             disk["round"] = new_round
+            disk["runId"] = run_id
+            disk["committedResultRunId"] = None
             disk["state"] = "starting"
+            disk["phase"] = None
+            disk["timings"] = None
             disk["childPid"] = None
+            disk["childPidStartTime"] = None
             disk["supervisorPid"] = None
+            disk["supervisorPidStartTime"] = None
+            disk["launcherPid"] = launcher_pid
+            disk["launcherPidStartTime"] = launcher_start_time
             disk["endedAt"] = None
             disk["errorSummary"] = None
             disk["lastTool"] = None
@@ -2569,32 +5487,182 @@ def cmd_resume(args: argparse.Namespace) -> int:
             disk["explicitEffort"] = model_res["cliEffort"]
             disk["explicitServiceTier"] = tier_res["cliServiceTier"]
             disk["resultPath"] = str(result_file)
+            prep_committed = True
             return disk
 
-        update_manifest_locked(delegations_dir, args.job_id, _prep_resume)
+        prep_res = update_manifest_locked(delegations_dir, args.job_id, _prep_resume)
+        if prep_res is None:
+            if not is_worktree:
+                release_repo_lock(
+                    delegations_dir,
+                    repo_root,
+                    args.job_id,
+                    expected_round=new_round,
+                    expected_run_id=run_id,
+                )
+            return _error_json(
+                "job_not_found",
+                f"Job manifest disappeared during resume preparation: {args.job_id}",
+            )
+        if race_error is not None or not prep_committed:
+            if not is_worktree:
+                release_repo_lock(
+                    delegations_dir,
+                    repo_root,
+                    args.job_id,
+                    expected_round=new_round,
+                    expected_run_id=run_id,
+                )
+            if race_error is not None:
+                return _error_json(race_error[0], race_error[1], exit_code=race_error[2])
+            return _error_json(
+                "resume_failed",
+                f"Resume preparation did not commit for job '{args.job_id}'.",
+            )
+
+        job_dir.mkdir(parents=True, exist_ok=True)
+        schema_path = _ensure_schema_in_job_dir(job_dir)
+        atomic_write_text(prompt_file, f"{reply_text}\n\n{PROTOCOL_FOOTER_RESUME}\n")
+
+        argv: List[str] = []
+        if backend == "exec":
+            assert codex_bin is not None
+            argv = build_codex_resume_cmd(
+                codex_bin=codex_bin,
+                thread_id=thread_id,
+                mode=mode,
+                schema_path=schema_path,
+                result_path=result_file,
+                cli_model=model_res["cliModel"],
+                cli_effort=model_res["cliEffort"],
+                is_git_repo=is_git,
+                images=images,
+                cli_service_tier=tier_res["cliServiceTier"],
+            )
+
+        atomic_write_json(
+            cmd_json_path,
+            {
+                "backend": backend,
+                "argv": argv,
+                "codexBin": codex_bin,
+                "appServerUrl": custom_app_server_url or "stdio://",
+                "disabledPluginIds": disabled_plugins,
+                "cwd": work_dir,
+                "workDir": work_dir,
+                "model": model_res["cliModel"],
+                "effort": model_res["cliEffort"],
+                "serviceTier": tier_res["cliServiceTier"],
+                "mode": mode,
+                "promptFile": str(prompt_file),
+                "resultFile": str(result_file),
+                "eventsFile": str(events_file),
+                "streamFile": str(stream_file),
+                "stderrFile": str(stderr_file),
+                "schemaFile": str(schema_path),
+                "timingsFile": str(timings_file),
+                "images": list(images),
+                "resumeThreadId": thread_id,
+                "repoRoot": repo_root,
+                "isWorktree": is_worktree,
+                "managedWorktree": managed_worktree,
+                "isResume": True,
+                "round": new_round,
+                "runId": run_id,
+            },
+        )
+
+        pre_sup_disk = read_manifest_locked(delegations_dir, args.job_id)
+        if (
+            pre_sup_disk is None
+            or not _manifest_matches_fence(pre_sup_disk, args.job_id, new_round, run_id)
+            or pre_sup_disk.get("state") != "starting"
+        ):
+            latest = pre_sup_disk or m
+            out = dict(latest)
+            out["manifestPath"] = str(manifest_path_for(delegations_dir, args.job_id))
+            _emit_json(out)
+            return 1 if latest.get("state") == "failed" else 0
 
         sup_pid = spawn_detached_supervisor(
             delegations_dir, args.job_id, new_round, cmd_json_path
         )
+        spawned = True
+    except Exception as exc:
+        if not spawned:
+            if prep_committed:
+                fail_ts = now_iso()
 
-        def _set_sup(disk: Dict[str, Any]) -> Dict[str, Any]:
+                def _rollback_failed_resume(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                    if not _manifest_matches_fence(disk, args.job_id, new_round, run_id):
+                        return None
+                    if disk.get("state") != "starting":
+                        return None
+                    if disk.get("state") in PROTECTED_EXTERNAL_STATES:
+                        return None
+                    if disk.get("supervisorPid") is not None:
+                        return None
+                    disk["state"] = "failed"
+                    disk["phase"] = None
+                    disk["activeTurnId"] = None
+                    disk["controlSocketPath"] = None
+                    disk["controlSocketStat"] = None
+                    disk["committedResultRunId"] = None
+                    disk["endedAt"] = fail_ts
+                    disk["lastEventAt"] = fail_ts
+                    disk["errorSummary"] = f"Failed to resume job: {exc}"
+                    return disk
+
+                try:
+                    update_manifest_locked(delegations_dir, args.job_id, _rollback_failed_resume)
+                except Exception:
+                    pass
+            if not is_worktree:
+                release_repo_lock(
+                    delegations_dir,
+                    repo_root,
+                    args.job_id,
+                    expected_round=new_round,
+                    expected_run_id=run_id,
+                )
+        return _error_json("resume_failed", f"Failed to resume job: {exc}")
+
+    # Post-spawn bookkeeping: NEVER release repo lock or rollback once supervisor spawned
+    try:
+        sup_start_time = _get_pid_start_time(sup_pid)
+
+        def _set_sup(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            if not _manifest_matches_fence(disk, args.job_id, new_round, run_id):
+                return None
             disk["supervisorPid"] = sup_pid
+            disk["supervisorPidStartTime"] = sup_start_time
             return disk
 
         update_manifest_locked(delegations_dir, args.job_id, _set_sup)
         if not is_worktree:
-            update_repo_lock_pids(delegations_dir, repo_root, args.job_id, supervisor_pid=sup_pid)
-    except Exception as exc:
-        if not is_worktree:
-            release_repo_lock(delegations_dir, repo_root, args.job_id)
-        return _error_json("resume_failed", f"Failed to resume job: {exc}")
+            update_repo_lock_pids(
+                delegations_dir,
+                repo_root,
+                args.job_id,
+                supervisor_pid=sup_pid,
+                supervisor_pid_start_time=sup_start_time,
+                expected_round=new_round,
+                expected_run_id=run_id,
+            )
+    except Exception:
+        pass
 
-    # Wait briefly for supervisor to spawn codex child
-    deadline = time.monotonic() + max(0.5, float(args.start_wait))
+    # Wait briefly for supervisor to spawn codex child / start app-server turn
+    deadline = time.monotonic() + max(0.5, start_wait_sec)
     latest = read_json_file(manifest_path_for(delegations_dir, args.job_id)) or m
     while time.monotonic() < deadline:
         latest = reconcile_manifest_liveness(delegations_dir, args.job_id) or latest
-        if latest.get("childPid") or latest.get("state") in TERMINAL_STATES:
+        if latest.get("state") in TERMINAL_STATES:
+            break
+        if backend == "app-server":
+            if latest.get("activeTurnId"):
+                break
+        elif latest.get("childPid"):
             break
         time.sleep(0.05)
 
@@ -2602,6 +5670,1017 @@ def cmd_resume(args: argparse.Namespace) -> int:
     out["manifestPath"] = str(manifest_path_for(delegations_dir, args.job_id))
     _emit_json(out)
     return 1 if latest.get("state") == "failed" else 0
+
+
+def cmd_steer(args: argparse.Namespace) -> int:
+    try:
+        validate_job_id(args.job_id)
+    except ValueError as exc:
+        return _error_json("invalid_job_id", str(exc))
+
+    try:
+        timeout_raw = _validate_finite_float(
+            "--timeout", args.timeout, min_value=0.0, allow_zero=False
+        )
+    except ValueError as exc:
+        return _error_json("invalid_argument", str(exc), exit_code=2)
+
+    if args.message_file is not None and args.spec is not None:
+        return _error_json(
+            "conflicting_arguments",
+            "Cannot combine --message-file and --spec; pass only one.",
+            exit_code=2,
+        )
+
+    message_file_arg = args.message_file if args.message_file is not None else args.spec
+    msg_chunks: List[str] = []
+    if message_file_arg:
+        mp = Path(os.path.expanduser(message_file_arg)).resolve()
+        msg_text, msg_err = read_text_file_safe(
+            mp, label="Message file", not_found_code="message_file_not_found"
+        )
+        if msg_err is not None or msg_text is None:
+            err_code, err_msg = msg_err or (
+                "file_read_error",
+                f"Could not read message file: {message_file_arg}",
+            )
+            return _error_json(err_code, err_msg)
+        msg_chunks.append(msg_text.strip())
+    if args.message:
+        msg_chunks.append(args.message.strip())
+    steer_text = "\n\n".join(c for c in msg_chunks if c)
+
+    try:
+        images = _validate_images(args.image)
+    except ValueError as exc:
+        return _error_json("invalid_argument", str(exc))
+
+    if not steer_text and not images:
+        return _error_json(
+            "missing_message",
+            "Either --message, --message-file, --spec, or --image is required.",
+        )
+
+    timeout_sec = max(0.5, timeout_raw)
+    delegations_dir = get_delegations_dir()
+    m = reconcile_manifest_liveness(delegations_dir, args.job_id)
+    if m is None:
+        return _error_json("job_not_found", f"Job not found: {args.job_id}")
+
+    state = str(m.get("state") or "")
+    if state not in ACTIVE_STATES:
+        return _error_json(
+            "job_not_active",
+            f"Job '{args.job_id}' is not active (state={state}). Use 'resume' for finished jobs.",
+            jobId=args.job_id,
+            state=state,
+        )
+
+    backend = str(m.get("backend") or LEGACY_MANIFEST_BACKEND)
+    if backend != "app-server":
+        return _error_json(
+            "unsupported_backend",
+            f"Job '{args.job_id}' uses backend '{backend}'; live 'steer' requires '--backend app-server'.",
+            jobId=args.job_id,
+            backend=backend,
+        )
+
+    sock_path = m.get("controlSocketPath")
+    if not isinstance(sock_path, str) or not sock_path.strip():
+        return _error_json(
+            "control_socket_unavailable",
+            f"Job '{args.job_id}' has no active control socket.",
+            jobId=args.job_id,
+            state=state,
+        )
+
+    ipc_payload: Dict[str, Any] = {
+        "cmd": "steer",
+        "message": steer_text,
+        "images": images,
+        "runId": m.get("runId"),
+    }
+    active_turn_id = m.get("activeTurnId")
+    if isinstance(active_turn_id, str) and active_turn_id.strip():
+        ipc_payload["expectedTurnId"] = active_turn_id.strip()
+
+    try:
+        resp = app_server_backend.send_control_command(
+            sock_path,
+            ipc_payload,
+            timeout=timeout_sec,
+        )
+    except app_server_backend.AppServerTransportError as exc:
+        return _error_json(
+            "control_socket_error",
+            str(exc),
+            jobId=args.job_id,
+            threadId=m.get("childThreadId"),
+        )
+
+    if not resp.get("ok"):
+        err_msg = str(resp.get("error") or "Steer command failed")
+        resp_code = resp.get("code")
+        low = err_msg.lower()
+        if resp_code == "stale_run_id":
+            err_code = "stale_run_id"
+        elif resp_code == "stale_turn_id" or "stale" in low or "expectedturnid" in low:
+            err_code = "stale_turn_id"
+        elif "no active turn" in low:
+            err_code = "no_active_turn"
+        else:
+            err_code = "steer_failed"
+        extra: Dict[str, Any] = {
+            "jobId": args.job_id,
+            "threadId": m.get("childThreadId"),
+        }
+        if resp_code is not None:
+            extra["rpcCode"] = resp_code
+        return _error_json(err_code, err_msg, **extra)
+
+    _emit_json(
+        {
+            "ok": True,
+            "jobId": args.job_id,
+            "threadId": m.get("childThreadId"),
+            "turnId": resp.get("turnId") or m.get("activeTurnId"),
+            "messageChars": len(steer_text),
+        }
+    )
+    return 0
+
+
+def _format_token_usage_compact(usage: Any) -> str:
+    if not isinstance(usage, dict):
+        return ""
+    total_obj = usage.get("total")
+    if isinstance(total_obj, dict):
+        tot = total_obj.get("totalTokens")
+        inp = total_obj.get("inputTokens")
+        out = total_obj.get("outputTokens")
+        parts: List[str] = []
+        if tot is not None:
+            parts.append(f"total={tot}")
+        if inp is not None:
+            parts.append(f"in={inp}")
+        if out is not None:
+            parts.append(f"out={out}")
+        if parts:
+            return " ".join(parts)
+    tot = usage.get("totalTokens") or usage.get("total_tokens")
+    if tot is not None:
+        return f"total={tot}"
+    return _truncate(json.dumps(usage, ensure_ascii=False), 80)
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    try:
+        validate_job_id(args.job_id)
+    except ValueError as exc:
+        return _error_json("invalid_job_id", str(exc))
+
+    try:
+        timeout_sec = _validate_finite_float("--timeout", args.timeout, min_value=0.0)
+        poll_interval_raw = _validate_finite_float(
+            "--poll-interval", args.poll_interval, min_value=0.0, allow_zero=False
+        )
+    except ValueError as exc:
+        return _error_json("invalid_argument", str(exc), exit_code=2)
+
+    delegations_dir = get_delegations_dir()
+    m = reconcile_manifest_liveness(delegations_dir, args.job_id)
+    if m is None:
+        return _error_json("job_not_found", f"Job not found: {args.job_id}")
+
+    poll_interval = max(0.05, poll_interval_raw)
+    raw_mode = bool(args.raw)
+
+    job_dir = job_dir_for(delegations_dir, args.job_id)
+    stream_path = job_dir / "stream.jsonl"
+    events_path = job_dir / "events.jsonl"
+    backend = str(m.get("backend") or LEGACY_MANIFEST_BACKEND)
+
+    active_tail_path: Optional[Path] = None
+    file_offset = 0
+    in_text_stream = False
+    streamed_item_ids: set = set()
+
+    def _end_text_line() -> None:
+        nonlocal in_text_stream
+        if in_text_stream:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            in_text_stream = False
+
+    def _pick_tail_path(terminal: bool) -> Optional[Path]:
+        nonlocal active_tail_path
+        if active_tail_path is not None:
+            return active_tail_path
+        if stream_path.is_file():
+            active_tail_path = stream_path
+            return active_tail_path
+        if backend == "app-server" and not terminal:
+            return None
+        if events_path.is_file():
+            active_tail_path = events_path
+            return active_tail_path
+        return None
+
+    def _render_formatted_event(ev: Dict[str, Any]) -> None:
+        nonlocal in_text_stream
+        etype = str(ev.get("type") or "")
+
+        if etype == "agent_message.delta":
+            delta = ev.get("delta")
+            if isinstance(delta, str) and delta:
+                item_id = ev.get("itemId")
+                if isinstance(item_id, str) and item_id:
+                    streamed_item_ids.add(item_id)
+                sys.stdout.write(delta)
+                sys.stdout.flush()
+                in_text_stream = not delta.endswith("\n")
+            return
+
+        if etype == "thread.started":
+            _end_text_line()
+            tid = ev.get("threadId") or ev.get("thread_id") or ""
+            sys.stdout.write(f"[thread] started {tid}\n".rstrip() + "\n")
+            sys.stdout.flush()
+            return
+
+        if etype == "turn.started":
+            _end_text_line()
+            tid = ev.get("turnId") or ev.get("turn_id") or ""
+            suffix = f" {tid}" if tid else ""
+            sys.stdout.write(f"[turn] started{suffix}\n")
+            sys.stdout.flush()
+            return
+
+        if etype == "item.started":
+            _end_text_line()
+            label = ev.get("tool") or extract_last_tool_from_event(ev)
+            if not label and isinstance(ev.get("item"), dict):
+                label = app_server_backend.extract_tool_label_from_v2_item(ev["item"])
+            if label:
+                sys.stdout.write(f"[tool] start: {label}\n")
+                sys.stdout.flush()
+            return
+
+        if etype == "item.completed":
+            _end_text_line()
+            item = ev.get("item")
+            if isinstance(item, dict):
+                itype = item.get("type")
+                item_id = item.get("id")
+                if itype in ("agentMessage", "agent_message"):
+                    if not (isinstance(item_id, str) and item_id in streamed_item_ids):
+                        txt = item.get("text")
+                        if isinstance(txt, str) and txt.strip():
+                            sys.stdout.write(f"[agent] {_truncate(txt, 200)}\n")
+                            sys.stdout.flush()
+                    return
+                label = (
+                    ev.get("tool")
+                    or app_server_backend.extract_tool_label_from_v2_item(item)
+                    or extract_last_tool_from_event(ev)
+                )
+                if label:
+                    ec = item.get("exitCode")
+                    if ec is None:
+                        ec = item.get("exit_code")
+                    ec_suffix = f" (exit={ec})" if ec is not None else ""
+                    sys.stdout.write(f"[tool] done: {label}{ec_suffix}\n")
+                    sys.stdout.flush()
+            return
+
+        if etype == "turn.plan.updated":
+            _end_text_line()
+            expl = ev.get("explanation")
+            plan = ev.get("plan")
+            if isinstance(expl, str) and expl.strip():
+                summary = _truncate(expl, 120)
+            elif isinstance(plan, list):
+                summary = f"{len(plan)} steps"
+            else:
+                summary = "updated"
+            sys.stdout.write(f"[plan] {summary}\n")
+            sys.stdout.flush()
+            return
+
+        if etype == "turn.diff.updated":
+            _end_text_line()
+            diff_text = ev.get("diff")
+            nlines = len(diff_text.splitlines()) if isinstance(diff_text, str) else 0
+            sys.stdout.write(f"[diff] updated ({nlines} lines)\n")
+            sys.stdout.flush()
+            return
+
+        if etype == "token_usage.updated":
+            _end_text_line()
+            compact = _format_token_usage_compact(ev.get("tokenUsage"))
+            if compact:
+                sys.stdout.write(f"[tokens] {compact}\n")
+                sys.stdout.flush()
+            return
+
+        if etype == "steer":
+            _end_text_line()
+            if ev.get("ok"):
+                msg = _truncate(str(ev.get("message") or ""), 80)
+                turn_id = ev.get("turnId") or ""
+                sys.stdout.write(f"[steer] sent ({turn_id}): {msg}\n")
+            else:
+                sys.stdout.write(f"[steer] failed: {ev.get('error') or 'unknown error'}\n")
+            sys.stdout.flush()
+            return
+
+        if etype == "interrupt":
+            _end_text_line()
+            status = "sent" if ev.get("ok") else f"failed: {ev.get('error')}"
+            sys.stdout.write(f"[interrupt] {status}\n")
+            sys.stdout.flush()
+            return
+
+        if etype in ("error", "turn.failed"):
+            _end_text_line()
+            err = ev.get("message") or extract_error_from_event(ev) or "error"
+            sys.stdout.write(f"[error] {err}\n")
+            sys.stdout.flush()
+            return
+
+        if etype == "turn.completed":
+            _end_text_line()
+            st = ev.get("status") or "completed"
+            sys.stdout.write(f"[turn] completed (status={st})\n")
+            sys.stdout.flush()
+            return
+
+    def _drain_file(terminal: bool) -> None:
+        nonlocal file_offset
+        target = _pick_tail_path(terminal)
+        if target is None or not target.is_file():
+            return
+        try:
+            with target.open("rb") as fh:
+                fh.seek(file_offset)
+                chunk = fh.read()
+        except OSError:
+            return
+        if not chunk:
+            return
+
+        if not terminal:
+            last_nl = chunk.rfind(b"\n")
+            if last_nl < 0:
+                return
+            consumable = chunk[: last_nl + 1]
+            file_offset += len(consumable)
+        else:
+            consumable = chunk
+            file_offset += len(consumable)
+
+        for raw_line in consumable.splitlines(keepends=True):
+            text_line = raw_line.decode("utf-8", errors="replace")
+            if raw_mode:
+                if text_line.strip():
+                    sys.stdout.write(text_line if text_line.endswith("\n") else text_line + "\n")
+                    sys.stdout.flush()
+                continue
+            stripped = text_line.strip()
+            if not stripped:
+                continue
+            try:
+                ev = json.loads(stripped)
+            except ValueError:
+                continue
+            if isinstance(ev, dict):
+                _render_formatted_event(ev)
+
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        is_terminal = m.get("state") in TERMINAL_STATES
+        _drain_file(terminal=is_terminal)
+        if is_terminal:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            _end_text_line()
+            sys.stderr.write(
+                f"[agy2codex] watch timed out after {timeout_sec:g}s (job={args.job_id} state={m.get('state')})\n"
+            )
+            sys.stderr.flush()
+            return 124
+        time.sleep(min(poll_interval, remaining))
+        m = reconcile_manifest_liveness(delegations_dir, args.job_id) or m
+
+    final_state = str(m.get("state") or "failed")
+    if not raw_mode:
+        _end_text_line()
+        err_sum = m.get("errorSummary")
+        err_suffix = f" error={_truncate(str(err_sum), 120)}" if err_sum else ""
+        sys.stdout.write(f"[agy2codex] job={args.job_id} state={final_state}{err_suffix}\n")
+        sys.stdout.flush()
+    return EXIT_CODE_BY_STATE.get(final_state, 1)
+
+
+def _interrupt_app_server_if_active(
+    manifest: Dict[str, Any],
+    *,
+    expected_turn_id: Optional[str] = None,
+    wait_seconds: float = 2.0,
+) -> Dict[str, Any]:
+    """Attempt graceful JSON-RPC turn/interrupt over control socket before signal/probe fallback."""
+    result: Dict[str, Any] = {
+        "attempted": False,
+        "ok": False,
+        "interrupted": False,
+        "terminal": False,
+        "turnStatus": None,
+        "turnId": None,
+        "error": None,
+        "code": None,
+    }
+    if str(manifest.get("backend") or LEGACY_MANIFEST_BACKEND) != "app-server":
+        return result
+    sock_path = manifest.get("controlSocketPath")
+    if not isinstance(sock_path, str) or not sock_path.strip():
+        return result
+    if not Path(sock_path).exists():
+        return result
+
+    result["attempted"] = True
+    payload: Dict[str, Any] = {
+        "cmd": "interrupt",
+        "runId": manifest.get("runId"),
+        "requireTerminal": True,
+        "waitTimeout": float(wait_seconds),
+    }
+    eff_turn_id = (
+        expected_turn_id
+        if isinstance(expected_turn_id, str) and expected_turn_id.strip()
+        else _current_run_turn_id(manifest)
+    )
+    if isinstance(eff_turn_id, str) and eff_turn_id.strip():
+        payload["expectedTurnId"] = eff_turn_id.strip()
+
+    try:
+        resp = app_server_backend.send_control_command(
+            sock_path,
+            payload,
+            timeout=max(2.5, float(wait_seconds) + 3.0),
+        )
+    except (app_server_backend.AppServerTransportError, OSError) as exc:
+        result["error"] = str(exc)
+        return result
+
+    result["ok"] = bool(resp.get("ok"))
+    result["interrupted"] = bool(resp.get("interrupted"))
+    result["terminal"] = bool(resp.get("terminal"))
+    result["turnStatus"] = resp.get("turnStatus")
+    result["turnId"] = resp.get("turnId")
+    result["error"] = resp.get("error")
+    result["code"] = resp.get("code")
+
+    child_pid = manifest.get("childPid")
+    child_start = manifest.get("childPidStartTime")
+    sup_pid = manifest.get("supervisorPid")
+    sup_start = manifest.get("supervisorPidStartTime")
+    if isinstance(child_pid, int) and child_pid > 0:
+        deadline = time.monotonic() + max(0.1, wait_seconds)
+        while (
+            time.monotonic() < deadline
+            and _inspect_process_identity(child_pid, child_start) == PID_IDENTITY_SAME
+        ):
+            time.sleep(0.05)
+    elif isinstance(sup_pid, int) and sup_pid > 0 and not _is_unix_app_server(
+        manifest.get("backend"), manifest.get("appServerUrl")
+    ):
+        deadline = time.monotonic() + max(0.1, wait_seconds)
+        while (
+            time.monotonic() < deadline
+            and _inspect_process_identity(sup_pid, sup_start) == PID_IDENTITY_SAME
+        ):
+            time.sleep(0.05)
+    return result
+
+
+def _verify_unix_remote_turn_stopped(
+    delegations_dir: Path,
+    job_id: str,
+    manifest: Dict[str, Any],
+    ipc_result: Dict[str, Any],
+    *,
+    expected_turn_id: Optional[str] = None,
+    sup_stopped: bool = True,
+    launcher_stopped: bool = True,
+) -> Tuple[bool, Optional[str]]:
+    """Verify whether a remote unix:// app-server turn is confirmed terminal."""
+    app_server_url = manifest.get("appServerUrl")
+    sup_pid = manifest.get("supervisorPid")
+    sup_start = manifest.get("supervisorPidStartTime")
+    expected_run_id = manifest.get("runId")
+
+    # Re-read manifest under lock in case supervisor updated threadId/turnId or finished finalizing
+    latest = read_manifest_locked(delegations_dir, job_id) or manifest
+    if expected_run_id is not None and latest.get("runId") not in (None, expected_run_id):
+        latest = manifest
+
+    thread_id = latest.get("childThreadId") or manifest.get("childThreadId")
+    turn_id = (
+        _current_run_turn_id(latest, expected_run_id)
+        or expected_turn_id
+        or _current_run_turn_id(manifest, expected_run_id)
+    )
+    submit_uncertain = bool(latest.get("remoteTurnSubmitUncertain")) and not bool(turn_id)
+    pre_submit_turn_ids = (
+        latest.get("preSubmitTurnIds")
+        if isinstance(latest.get("preSubmitTurnIds"), list)
+        else (
+            None
+            if "preSubmitTurnIds" in latest
+            else (
+                manifest.get("preSubmitTurnIds")
+                if isinstance(manifest.get("preSubmitTurnIds"), list)
+                else None
+            )
+        )
+    )
+
+    ipc_turn_id = ipc_result.get("turnId")
+    ipc_turn_matches = (
+        not isinstance(ipc_turn_id, str)
+        or not ipc_turn_id.strip()
+        or turn_id is None
+        or ipc_turn_id.strip() == turn_id
+    )
+    if (
+        ipc_result.get("terminal") is True
+        and sup_stopped
+        and launcher_stopped
+        and ipc_turn_matches
+        and latest.get("remoteTurnConfirmedTerminal") is not False
+        and not submit_uncertain
+    ):
+        return True, None
+
+    if isinstance(thread_id, str) and thread_id.strip():
+        probe = app_server_backend.probe_unix_turn_status(
+            str(app_server_url or ""),
+            thread_id.strip(),
+            turn_id=turn_id.strip() if isinstance(turn_id, str) and turn_id.strip() else None,
+            timeout=5.0,
+            pre_submit_turn_ids=pre_submit_turn_ids,
+            submit_uncertain=submit_uncertain,
+        )
+        if probe.get("ok") and probe.get("terminal") is True:
+            return True, None
+        err = probe.get("error") or probe.get("reason") or (
+            f"remote turn status={probe.get('turnStatus')!r}, threadStatus={probe.get('threadStatus')!r}"
+        )
+        return False, str(err)
+
+    # No threadId was ever recorded: safe only if supervisor & launcher are confirmed gone and didn't mark unconfirmed
+    latest = read_manifest_locked(delegations_dir, job_id) or latest
+    if expected_run_id is not None and latest.get("runId") not in (None, expected_run_id):
+        latest = manifest
+    if latest.get("remoteTurnConfirmedTerminal") is False or bool(latest.get("remoteTurnSubmitUncertain")):
+        return False, "remote turn was marked unconfirmed without threadId"
+    if sup_stopped and launcher_stopped and (
+        sup_pid is None or _inspect_process_identity(sup_pid, sup_start) == PID_IDENTITY_GONE_OR_REUSED
+    ):
+        return True, None
+    return False, ipc_result.get("error") or "supervisor still alive or identity unknown without confirmed remote turn stop"
+
+
+def _handoff_snapshot_key(
+    manifest: Dict[str, Any], orig_run_id: Optional[str]
+) -> Tuple[Any, ...]:
+    """Stable identity tuple of all processes/turns registered for a run during start-vs-stop handoff."""
+    raw_pre_ids = manifest.get("preSubmitTurnIds")
+    pre_ids_key = tuple(raw_pre_ids) if isinstance(raw_pre_ids, list) else None
+    return (
+        manifest.get("childPid"),
+        manifest.get("childPidStartTime"),
+        manifest.get("supervisorPid"),
+        manifest.get("supervisorPidStartTime"),
+        manifest.get("launcherPid"),
+        manifest.get("launcherPidStartTime"),
+        manifest.get("childThreadId"),
+        _current_run_turn_id(manifest, orig_run_id),
+        bool(manifest.get("remoteTurnSubmitUncertain")),
+        pre_ids_key,
+        manifest.get("controlSocketPath"),
+    )
+
+
+def _clear_control_socket_locked(
+    delegations_dir: Path,
+    job_id: str,
+    expected_round: Optional[int],
+    expected_run_id: Optional[str],
+    *,
+    clear_active_turn: bool = True,
+    remote_confirmed_terminal: Optional[bool] = None,
+    clear_stop_pending: bool = False,
+    stop_pending: Optional[bool] = None,
+    stop_pending_run_id: Optional[str] = None,
+    clear_socket: bool = True,
+    unlink_socket: bool = True,
+    expected_handoff_key: Optional[Tuple[Any, ...]] = None,
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Update stop/socket fields under manifest lock; returns (committed, latest_disk)."""
+    sock_to_unlink: Optional[Tuple[Optional[str], Any, Optional[str]]] = None
+    committed = False
+    observed_disk: Optional[Dict[str, Any]] = None
+
+    def _clear(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal sock_to_unlink, committed, observed_disk
+        observed_disk = dict(disk)
+        if expected_round is not None and disk.get("round") != expected_round:
+            return None
+        if expected_run_id is not None and disk.get("runId") != expected_run_id:
+            return None
+        if (
+            expected_handoff_key is not None
+            and _handoff_snapshot_key(disk, expected_run_id) != expected_handoff_key
+        ):
+            return None
+        changed = False
+        if clear_socket:
+            if disk.get("controlSocketPath") and disk.get("controlSocketStat"):
+                sock_to_unlink = (
+                    str(disk["controlSocketPath"]),
+                    disk["controlSocketStat"],
+                    disk.get("runId"),
+                )
+            if disk.get("controlSocketPath") is not None:
+                disk["controlSocketPath"] = None
+                changed = True
+            if disk.get("controlSocketStat") is not None:
+                disk["controlSocketStat"] = None
+                changed = True
+        if clear_active_turn and disk.get("activeTurnId") is not None:
+            disk["activeTurnId"] = None
+            changed = True
+        if remote_confirmed_terminal is not None:
+            if disk.get("remoteTurnConfirmedTerminal") != remote_confirmed_terminal:
+                disk["remoteTurnConfirmedTerminal"] = remote_confirmed_terminal
+                changed = True
+            if remote_confirmed_terminal is True and disk.get("remoteTurnSubmitUncertain"):
+                disk["remoteTurnSubmitUncertain"] = False
+                changed = True
+        if clear_stop_pending or stop_pending is False:
+            if disk.get("stopPending") or disk.get("stopPendingRunId") is not None:
+                disk["stopPending"] = False
+                disk["stopPendingRunId"] = None
+                changed = True
+        elif stop_pending is True:
+            eff_sp_run = (
+                stop_pending_run_id if stop_pending_run_id is not None else disk.get("runId")
+            )
+            if (
+                disk.get("stopPending") is not True
+                or disk.get("stopPendingRunId") != eff_sp_run
+            ):
+                disk["stopPending"] = True
+                disk["stopPendingRunId"] = eff_sp_run
+                changed = True
+        committed = True
+        observed_disk = dict(disk)
+        return disk if changed else None
+
+    try:
+        update_manifest_locked(delegations_dir, job_id, _clear)
+    except Exception:
+        return False, observed_disk
+    if committed and unlink_socket and sock_to_unlink is not None:
+        _try_unlink_control_socket(
+            delegations_dir,
+            job_id,
+            sock_to_unlink[0],
+            sock_to_unlink[1],
+            run_id=sock_to_unlink[2],
+        )
+    return committed, observed_disk
+
+
+def _stop_job_processes_and_verify(
+    delegations_dir: Path,
+    job_id: str,
+    manifest: Dict[str, Any],
+    *,
+    is_unix: bool,
+    orig_active_turn_id: Optional[str],
+    orig_state: Optional[str] = None,
+    orig_stop_pending: bool = False,
+    child_wait_seconds: float = 1.5,
+    include_force_kill_child: bool = False,
+    sup_grace_wait: float = 1.0,
+    max_handoff_passes: int = 5,
+) -> Tuple[bool, bool, Optional[str], bool, Optional[int], bool]:
+    """Stop local child/supervisor/launcher (with 3-state identity), converge manifest-locked
+    handoff for the same runId, verify remote unix:// stoppage AFTER supervisor stops, and
+    atomically commit stop verification under the manifest lock.
+
+    Returns (child_stopped, sup_stopped, probe_err, remote_stopped, latest_child_pid, fenced_out).
+    """
+    orig_round = manifest.get("round")
+    orig_run_id = manifest.get("runId")
+    repo_root = manifest.get("repoRoot")
+    is_worktree = bool(manifest.get("isWorktree"))
+    check_launcher = (orig_state == "starting") or bool(orig_stop_pending)
+
+    cur_m: Dict[str, Any] = dict(manifest)
+    stopped_child_ids: Set[Tuple[Any, Any]] = set()
+    stopped_sup_ids: Set[Tuple[Any, Any]] = set()
+    stopped_launcher_ids: Set[Tuple[Any, Any]] = set()
+
+    child_stopped = False
+    sup_stopped = True
+    remote_stopped = True
+    probe_err: Optional[str] = None
+    fenced_out = False
+    handoff_committed = False
+
+    for _attempt in range(max(1, int(max_handoff_passes))):
+        child_pid = cur_m.get("childPid")
+        child_start = cur_m.get("childPidStartTime")
+        sup_pid = cur_m.get("supervisorPid")
+        sup_start = cur_m.get("supervisorPidStartTime")
+        launcher_pid = cur_m.get("launcherPid")
+        launcher_start = cur_m.get("launcherPidStartTime")
+        cur_turn_id = _current_run_turn_id(cur_m, orig_run_id) or orig_active_turn_id
+
+        ipc_res = _interrupt_app_server_if_active(
+            cur_m, expected_turn_id=cur_turn_id, wait_seconds=2.0
+        )
+
+        # 1. Stop local child process (if any)
+        child_key = (child_pid, child_start)
+        if child_pid is None or child_key in stopped_child_ids:
+            local_child_stopped = True
+        else:
+            local_child_stopped = terminate_pid_gracefully(
+                child_pid,
+                first_sig=signal.SIGINT,
+                wait_seconds=child_wait_seconds,
+                fallback_sig=signal.SIGTERM,
+                fallback_wait=1.0,
+                force_sig=signal.SIGKILL,
+                force_wait=0.5,
+                expected_start_time=child_start,
+            )
+            if local_child_stopped:
+                stopped_child_ids.add(child_key)
+
+        # 2. Stop supervisor process (if any) BEFORE final remote unix:// probe
+        sup_key = (sup_pid, sup_start)
+        if sup_pid is None or sup_key in stopped_sup_ids:
+            sup_stopped = True
+        else:
+            if (
+                _inspect_process_identity(sup_pid, sup_start) == PID_IDENTITY_SAME
+                and (
+                    is_unix
+                    or include_force_kill_child
+                    or str(cur_m.get("backend") or LEGACY_MANIFEST_BACKEND) == "app-server"
+                )
+            ):
+                sup_deadline = time.monotonic() + sup_grace_wait
+                while (
+                    time.monotonic() < sup_deadline
+                    and _inspect_process_identity(sup_pid, sup_start) == PID_IDENTITY_SAME
+                ):
+                    time.sleep(0.05)
+            sup_stopped = terminate_pid_gracefully(
+                sup_pid,
+                first_sig=signal.SIGTERM,
+                wait_seconds=1.0,
+                fallback_sig=signal.SIGKILL,
+                fallback_wait=0.5,
+                expected_start_time=sup_start,
+            )
+            if sup_stopped:
+                stopped_sup_ids.add(sup_key)
+
+        # 3. If still starting without supervisorPid, wait/stop launcherPid before confirming handoff
+        launcher_stopped = True
+        launcher_key = (launcher_pid, launcher_start)
+        if (
+            sup_pid is None
+            and check_launcher
+            and isinstance(launcher_pid, int)
+            and launcher_pid > 0
+            and launcher_pid != os.getpid()
+            and launcher_key not in stopped_launcher_ids
+        ):
+            l_id = _inspect_process_identity(launcher_pid, launcher_start)
+            if l_id == PID_IDENTITY_GONE_OR_REUSED:
+                stopped_launcher_ids.add(launcher_key)
+            elif l_id == PID_IDENTITY_SAME:
+                l_deadline = time.monotonic() + min(1.0, max(0.2, sup_grace_wait))
+                while (
+                    time.monotonic() < l_deadline
+                    and _inspect_process_identity(launcher_pid, launcher_start) == PID_IDENTITY_SAME
+                ):
+                    peek = read_json_file(manifest_path_for(delegations_dir, job_id))
+                    if (
+                        peek is not None
+                        and peek.get("runId") == orig_run_id
+                        and peek.get("supervisorPid") is not None
+                    ):
+                        break
+                    time.sleep(0.05)
+                peek = read_json_file(manifest_path_for(delegations_dir, job_id))
+                if (
+                    peek is not None
+                    and peek.get("runId") == orig_run_id
+                    and peek.get("supervisorPid") is not None
+                ):
+                    launcher_stopped = True
+                else:
+                    launcher_stopped = terminate_pid_gracefully(
+                        launcher_pid,
+                        first_sig=signal.SIGTERM,
+                        wait_seconds=1.0,
+                        fallback_sig=signal.SIGKILL,
+                        fallback_wait=0.5,
+                        expected_start_time=launcher_start,
+                    )
+                    if launcher_stopped:
+                        stopped_launcher_ids.add(launcher_key)
+            else:
+                launcher_stopped = False
+
+        # 4. RE-READ manifest under manifest lock for the SAME orig_run_id!
+        latest_m = read_manifest_locked(delegations_dir, job_id)
+        if latest_m is None or (
+            (orig_round is not None and latest_m.get("round") != orig_round)
+            or (orig_run_id is not None and latest_m.get("runId") != orig_run_id)
+        ):
+            fenced_out = True
+            child_stopped = False
+            break
+
+        new_child_key = (latest_m.get("childPid"), latest_m.get("childPidStartTime"))
+        new_sup_key = (latest_m.get("supervisorPid"), latest_m.get("supervisorPidStartTime"))
+        new_launcher_key = (latest_m.get("launcherPid"), latest_m.get("launcherPidStartTime"))
+
+        new_child_appeared = (
+            latest_m.get("childPid") is not None
+            and new_child_key != child_key
+            and new_child_key not in stopped_child_ids
+        )
+        new_sup_appeared = (
+            latest_m.get("supervisorPid") is not None
+            and new_sup_key != sup_key
+            and new_sup_key not in stopped_sup_ids
+        )
+        new_launcher_appeared = (
+            latest_m.get("supervisorPid") is None
+            and check_launcher
+            and isinstance(latest_m.get("launcherPid"), int)
+            and latest_m.get("launcherPid") > 0
+            and latest_m.get("launcherPid") != os.getpid()
+            and new_launcher_key != launcher_key
+            and new_launcher_key not in stopped_launcher_ids
+        )
+        if new_child_appeared or new_sup_appeared or new_launcher_appeared:
+            cur_m = latest_m
+            continue
+
+        # 5. For unix:// app-server, verify remote turn AFTER supervisor & launcher stopped
+        #    using the freshly re-read manifest (catching any late threadId / lastTurnId!).
+        probe_err = None
+        remote_stopped = True
+        if is_unix:
+            latest_turn_id = _current_run_turn_id(latest_m, orig_run_id) or orig_active_turn_id
+            remote_stopped, probe_err = _verify_unix_remote_turn_stopped(
+                delegations_dir,
+                job_id,
+                latest_m,
+                ipc_res,
+                expected_turn_id=latest_turn_id,
+                sup_stopped=sup_stopped,
+                launcher_stopped=launcher_stopped,
+            )
+
+        if (
+            not local_child_stopped
+            and sup_stopped
+            and child_pid is not None
+            and _inspect_process_identity(child_pid, child_start) == PID_IDENTITY_GONE_OR_REUSED
+        ):
+            local_child_stopped = True
+            stopped_child_ids.add(child_key)
+
+        all_local_stopped = bool(local_child_stopped and sup_stopped and launcher_stopped)
+        child_stopped = bool(all_local_stopped and (remote_stopped if is_unix else True))
+        cur_m = latest_m
+
+        if not child_stopped:
+            # Check once if a newer PID/turn appeared while we were probing; otherwise stop retrying.
+            after_m = read_manifest_locked(delegations_dir, job_id)
+            if (
+                after_m is not None
+                and (orig_round is None or after_m.get("round") == orig_round)
+                and (orig_run_id is None or after_m.get("runId") == orig_run_id)
+                and _handoff_snapshot_key(after_m, orig_run_id)
+                != _handoff_snapshot_key(latest_m, orig_run_id)
+            ):
+                cur_m = after_m
+                continue
+            break
+
+        # 6. Atomically commit stop verification under manifest lock ONLY IF snapshot is unchanged!
+        verified_key = _handoff_snapshot_key(latest_m, orig_run_id)
+        committed, disk_after = _clear_control_socket_locked(
+            delegations_dir,
+            job_id,
+            orig_round,
+            orig_run_id,
+            clear_active_turn=True,
+            remote_confirmed_terminal=(True if is_unix else None),
+            clear_stop_pending=True,
+            clear_socket=True,
+            unlink_socket=sup_stopped,
+            expected_handoff_key=verified_key,
+        )
+        if committed:
+            handoff_committed = True
+            if disk_after is not None:
+                cur_m = disk_after
+            break
+
+        if disk_after is None or (
+            (orig_round is not None and disk_after.get("round") != orig_round)
+            or (orig_run_id is not None and disk_after.get("runId") != orig_run_id)
+        ):
+            fenced_out = True
+            child_stopped = False
+            break
+
+        # Snapshot mutated under lock (late childPid / supervisorPid / turnId registered) -> loop!
+        cur_m = disk_after
+        child_stopped = False
+
+    if handoff_committed and not fenced_out:
+        if not is_worktree and isinstance(repo_root, str) and repo_root:
+            release_repo_lock(
+                delegations_dir,
+                repo_root,
+                job_id,
+                expected_round=orig_round,
+                expected_run_id=orig_run_id,
+            )
+    else:
+        child_stopped = False
+        if not fenced_out:
+            if probe_err is None and is_unix and not remote_stopped:
+                probe_err = "remote turn handoff not confirmed stopped"
+            _clear_control_socket_locked(
+                delegations_dir,
+                job_id,
+                orig_round,
+                orig_run_id,
+                clear_active_turn=False,
+                remote_confirmed_terminal=(remote_stopped if is_unix else None),
+                stop_pending=True,
+                stop_pending_run_id=orig_run_id,
+                clear_socket=sup_stopped,
+                unlink_socket=sup_stopped,
+            )
+            if not is_worktree and isinstance(repo_root, str) and repo_root:
+                latest_m = read_manifest_locked(delegations_dir, job_id) or cur_m
+                cur_turn = _current_run_turn_id(latest_m, orig_run_id) or orig_active_turn_id
+                update_repo_lock_pids(
+                    delegations_dir,
+                    repo_root,
+                    job_id,
+                    supervisor_pid=latest_m.get("supervisorPid"),
+                    supervisor_pid_start_time=latest_m.get("supervisorPidStartTime"),
+                    child_pid=latest_m.get("childPid"),
+                    child_pid_start_time=latest_m.get("childPidStartTime"),
+                    expected_round=orig_round,
+                    expected_run_id=orig_run_id,
+                    child_thread_id=latest_m.get("childThreadId"),
+                    active_turn_id=cur_turn,
+                    last_turn_id=cur_turn,
+                    last_turn_run_id=(orig_run_id if cur_turn else None),
+                    remote_turn_confirmed_terminal=(False if is_unix else None),
+                    remote_turn_submit_uncertain=(
+                        bool(latest_m.get("remoteTurnSubmitUncertain")) if is_unix else None
+                    ),
+                    pre_submit_turn_ids=(
+                        latest_m.get("preSubmitTurnIds")
+                        if (is_unix and isinstance(latest_m.get("preSubmitTurnIds"), list))
+                        else None
+                    ),
+                    stop_pending=True,
+                    stop_pending_run_id=orig_run_id,
+                )
+
+    return child_stopped, sup_stopped, probe_err, remote_stopped, cur_m.get("childPid"), fenced_out
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
@@ -2614,9 +6693,39 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         return _error_json("job_not_found", f"Job not found: {args.job_id}")
 
     cancel_ts = now_iso()
+    already_human_takeover = False
+    already_terminal = False
+    orig_state: Optional[str] = None
+    orig_active_turn_id: Optional[str] = None
+    orig_remote_unconfirmed = False
+    orig_stop_pending = False
 
-    def _mark_cancelled(disk: Dict[str, Any]) -> Dict[str, Any]:
+    def _mark_cancelled(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal already_human_takeover, already_terminal, orig_state, orig_active_turn_id, orig_remote_unconfirmed, orig_stop_pending
+        orig_state = disk.get("state")
+        orig_active_turn_id = _current_run_turn_id(disk)
+        orig_remote_unconfirmed = disk.get("remoteTurnConfirmedTerminal") is False
+        orig_stop_pending = _has_pending_stop(disk)
+
+        if orig_state == "human_takeover":
+            already_human_takeover = True
+            return None
+        if orig_state in TERMINAL_STATES:
+            already_terminal = True
+            return None
+
+        is_unix_disk = _is_unix_app_server(disk.get("backend"), disk.get("appServerUrl"))
         disk["state"] = "cancelled"
+        disk["phase"] = None
+        disk["committedResultRunId"] = None
+        disk["stopPending"] = True
+        disk["stopPendingRunId"] = disk.get("runId")
+        if orig_active_turn_id:
+            disk["lastTurnId"] = orig_active_turn_id
+            disk["lastTurnRunId"] = disk.get("runId")
+        if not is_unix_disk:
+            if "activeTurnId" in disk:
+                disk["activeTurnId"] = None
         disk["endedAt"] = cancel_ts
         disk["lastEventAt"] = cancel_ts
         return disk
@@ -2625,25 +6734,241 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     if updated is None:
         return _error_json("job_not_found", f"Job not found: {args.job_id}")
 
-    child_pid = updated.get("childPid")
-    sup_pid = updated.get("supervisorPid")
+    if already_human_takeover:
+        is_unix_ht = _is_unix_app_server(updated.get("backend"), updated.get("appServerUrl"))
+        ht_thread_id = updated.get("childThreadId")
+        needs_ht_reprobe = is_unix_ht and (
+            orig_remote_unconfirmed
+            or bool(updated.get("remoteTurnSubmitUncertain"))
+            or (
+                orig_stop_pending
+                and isinstance(ht_thread_id, str)
+                and bool(ht_thread_id.strip())
+            )
+        )
+        if needs_ht_reprobe:
+            # Keep refusing cancellation (state stays human_takeover, NEVER signal local PIDs,
+            # still exit non-zero with error="already_human_takeover"), but perform a read-only
+            # remote re-probe so an earlier unconfirmed takeover can confirm terminal & release lock!
+            ht_round = updated.get("round")
+            ht_run_id = updated.get("runId")
+            ht_turn_id = _current_run_turn_id(updated, ht_run_id) or orig_active_turn_id
+            ht_submit_uncertain = bool(updated.get("remoteTurnSubmitUncertain")) and not bool(ht_turn_id)
+            ht_pre_ids = (
+                updated.get("preSubmitTurnIds")
+                if isinstance(updated.get("preSubmitTurnIds"), list)
+                else None
+            )
+            ht_url = updated.get("appServerUrl")
+            ht_repo_root = updated.get("repoRoot")
+            ht_is_worktree = bool(updated.get("isWorktree"))
+            ht_handoff_key = _handoff_snapshot_key(updated, ht_run_id)
+
+            def _no_unconfirmed_local_pids(m_snap: Dict[str, Any]) -> bool:
+                if _is_pid_alive_or_unknown(m_snap.get("childPid"), m_snap.get("childPidStartTime")):
+                    return False
+                if _is_pid_alive_or_unknown(
+                    m_snap.get("supervisorPid"), m_snap.get("supervisorPidStartTime")
+                ):
+                    return False
+                l_pid = m_snap.get("launcherPid")
+                if (
+                    m_snap.get("supervisorPid") is None
+                    and isinstance(l_pid, int)
+                    and l_pid > 0
+                    and l_pid != os.getpid()
+                    and _is_pid_alive_or_unknown(l_pid, m_snap.get("launcherPidStartTime"))
+                ):
+                    return False
+                return True
+
+            probe_confirmed = False
+            if isinstance(ht_thread_id, str) and ht_thread_id.strip():
+                probe = app_server_backend.probe_unix_turn_status(
+                    str(ht_url or ""),
+                    ht_thread_id.strip(),
+                    turn_id=(
+                        ht_turn_id.strip()
+                        if isinstance(ht_turn_id, str) and ht_turn_id.strip()
+                        else None
+                    ),
+                    timeout=5.0,
+                    pre_submit_turn_ids=ht_pre_ids,
+                    submit_uncertain=ht_submit_uncertain,
+                )
+                if probe.get("ok") and probe.get("terminal") is True:
+                    probe_confirmed = True
+
+            committed_reprobe = False
+            local_clear = False
+            if probe_confirmed:
+                def _commit_ht_reprobe(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                    nonlocal committed_reprobe, local_clear
+                    if disk.get("state") != "human_takeover":
+                        return None
+                    if ht_round is not None and disk.get("round") != ht_round:
+                        return None
+                    if ht_run_id is not None and disk.get("runId") != ht_run_id:
+                        return None
+                    if _handoff_snapshot_key(disk, ht_run_id) != ht_handoff_key:
+                        return None
+                    local_clear = _no_unconfirmed_local_pids(disk)
+                    disk["remoteTurnConfirmedTerminal"] = True
+                    disk["remoteTurnSubmitUncertain"] = False
+                    if disk.get("activeTurnId") is not None:
+                        disk["activeTurnId"] = None
+                    if local_clear and (
+                        disk.get("stopPending") or disk.get("stopPendingRunId") is not None
+                    ):
+                        disk["stopPending"] = False
+                        disk["stopPendingRunId"] = None
+                    committed_reprobe = True
+                    return disk
+
+                update_manifest_locked(delegations_dir, args.job_id, _commit_ht_reprobe)
+                if (
+                    committed_reprobe
+                    and local_clear
+                    and not ht_is_worktree
+                    and isinstance(ht_repo_root, str)
+                    and ht_repo_root
+                ):
+                    release_repo_lock(
+                        delegations_dir,
+                        ht_repo_root,
+                        args.job_id,
+                        expected_round=ht_round,
+                        expected_run_id=ht_run_id,
+                    )
+
+            return _error_json(
+                "already_human_takeover",
+                f"Job '{args.job_id}' is already in human_takeover state; refusing to cancel.",
+                exit_code=1,
+                jobId=args.job_id,
+                state="human_takeover",
+                remoteTurnConfirmedTerminal=bool(committed_reprobe),
+                childStopped=bool(committed_reprobe and local_clear),
+                probeConfirmed=bool(committed_reprobe),
+                manifestPath=str(manifest_path_for(delegations_dir, args.job_id)),
+            )
+
+        return _error_json(
+            "already_human_takeover",
+            f"Job '{args.job_id}' is already in human_takeover state; refusing to cancel.",
+            exit_code=1,
+            jobId=args.job_id,
+            state="human_takeover",
+            manifestPath=str(manifest_path_for(delegations_dir, args.job_id)),
+        )
+
+    is_unix = _is_unix_app_server(updated.get("backend"), updated.get("appServerUrl"))
     repo_root = updated.get("repoRoot")
     is_worktree = bool(updated.get("isWorktree"))
+    cancel_round = updated.get("round")
+    cancel_run_id = updated.get("runId")
+    child_pid = updated.get("childPid")
 
-    terminate_pid_gracefully(
-        child_pid, first_sig=signal.SIGINT, wait_seconds=1.5, fallback_sig=signal.SIGTERM, fallback_wait=1.0
-    )
-    terminate_pid_gracefully(
-        sup_pid, first_sig=signal.SIGTERM, wait_seconds=1.0, fallback_sig=signal.SIGKILL, fallback_wait=0.5
-    )
+    if already_terminal:
+        # Never signal stale PIDs for normal historical terminal jobs.
+        # However, if an earlier cancel/takeover left stopPending for this runId
+        # OR ANY terminal unix:// job still has remoteTurnConfirmedTerminal=False
+        # (e.g., state='failed' after Unix disconnect), MUST re-probe/re-verify!
+        needs_reverify = orig_stop_pending or (is_unix and orig_remote_unconfirmed)
+        if not needs_reverify:
+            out = dict(updated)
+            out["ok"] = True
+            out["alreadyTerminal"] = True
+            out["childStopped"] = True
+            out["supervisorStopped"] = True
+            out["manifestPath"] = str(manifest_path_for(delegations_dir, args.job_id))
+            _emit_json(out)
+            return 0
 
-    if not is_worktree and isinstance(repo_root, str) and repo_root:
-        release_repo_lock(delegations_dir, repo_root, args.job_id)
+        (
+            child_stopped,
+            sup_stopped,
+            probe_err,
+            remote_stopped,
+            child_pid,
+            _fenced_out,
+        ) = _stop_job_processes_and_verify(
+            delegations_dir,
+            args.job_id,
+            updated,
+            is_unix=is_unix,
+            orig_active_turn_id=orig_active_turn_id,
+            orig_state=orig_state,
+            orig_stop_pending=orig_stop_pending,
+            child_wait_seconds=1.5,
+            include_force_kill_child=False,
+            sup_grace_wait=1.0,
+        )
+
+        final_m = read_json_file(manifest_path_for(delegations_dir, args.job_id)) or updated
+        out = dict(final_m)
+        out["ok"] = bool(child_stopped)
+        out["alreadyTerminal"] = True
+        out["childStopped"] = bool(child_stopped)
+        out["supervisorStopped"] = bool(sup_stopped)
+        out["manifestPath"] = str(manifest_path_for(delegations_dir, args.job_id))
+        if not child_stopped:
+            if is_unix and not remote_stopped:
+                out["error"] = "remote_turn_not_confirmed_stopped"
+                out["message"] = (
+                    f"Job '{args.job_id}' remote unix:// turn is still not confirmed stopped"
+                    + (f": {probe_err}" if probe_err else ".")
+                )
+            else:
+                out["error"] = "child_still_alive"
+                out["message"] = (
+                    f"Job '{args.job_id}' original process (childPid={child_pid}) could not be confirmed stopped."
+                )
+            _emit_json(out)
+            return 1
+        _emit_json(out)
+        return 0
+
+    (
+        child_stopped,
+        sup_stopped,
+        probe_err,
+        remote_stopped,
+        child_pid,
+        _fenced_out,
+    ) = _stop_job_processes_and_verify(
+        delegations_dir,
+        args.job_id,
+        updated,
+        is_unix=is_unix,
+        orig_active_turn_id=orig_active_turn_id,
+        orig_state=orig_state,
+        orig_stop_pending=orig_stop_pending,
+        child_wait_seconds=1.5,
+        include_force_kill_child=False,
+        sup_grace_wait=1.0,
+    )
 
     final_m = read_json_file(manifest_path_for(delegations_dir, args.job_id)) or updated
     out = dict(final_m)
-    out["ok"] = True
+    out["ok"] = bool(child_stopped)
+    out["childStopped"] = child_stopped
+    out["supervisorStopped"] = sup_stopped
     out["manifestPath"] = str(manifest_path_for(delegations_dir, args.job_id))
+    if not child_stopped:
+        if is_unix and not remote_stopped:
+            out["error"] = "remote_turn_not_confirmed_stopped"
+            out["message"] = (
+                f"Job '{args.job_id}' was marked cancelled, but remote unix:// turn could not be confirmed stopped"
+                + (f": {probe_err}" if probe_err else ".")
+            )
+        else:
+            out["error"] = "child_still_alive"
+            out["message"] = (
+                f"Job '{args.job_id}' was marked cancelled, but child process PID {child_pid} is still alive."
+            )
+        _emit_json(out)
+        return 1
     _emit_json(out)
     return 0
 
@@ -2654,15 +6979,63 @@ def cmd_takeover(args: argparse.Namespace) -> int:
     except ValueError as exc:
         return _error_json("invalid_job_id", str(exc))
     delegations_dir = get_delegations_dir()
-    if not manifest_path_for(delegations_dir, args.job_id).is_file():
+    mpath = manifest_path_for(delegations_dir, args.job_id)
+    if not mpath.is_file():
         return _error_json("job_not_found", f"Job not found: {args.job_id}")
+
+    # Validate managed worktree integrity BEFORE takeover/chdir/exec
+    pre_m = read_json_file(mpath)
+    if pre_m is None:
+        return _error_json("job_not_found", f"Job not found: {args.job_id}")
+    if pre_m.get("managedWorktree"):
+        wt_ok, wt_reason = app_server_backend.validate_managed_worktree_path(
+            str(pre_m.get("repoRoot") or ""),
+            delegations_dir,
+            args.job_id,
+            str(pre_m.get("workDir") or ""),
+        )
+        if not wt_ok:
+            return _error_json(
+                "invalid_managed_worktree",
+                f"Managed worktree validation failed for job '{args.job_id}': {wt_reason}",
+                exit_code=1,
+                jobId=args.job_id,
+                workDir=pre_m.get("workDir"),
+                repoRoot=pre_m.get("repoRoot"),
+                reason=wt_reason,
+            )
 
     # STEP 1: Atomically mark state = human_takeover FIRST before signaling child!
     takeover_ts = now_iso()
+    was_already_terminal = False
+    orig_state: Optional[str] = None
+    orig_active_turn_id: Optional[str] = None
+    orig_remote_unconfirmed = False
+    orig_stop_pending = False
 
     def _mark_takeover(disk: Dict[str, Any]) -> Dict[str, Any]:
+        nonlocal was_already_terminal, orig_state, orig_active_turn_id, orig_remote_unconfirmed, orig_stop_pending
+        orig_state = disk.get("state")
+        was_already_terminal = orig_state in TERMINAL_STATES
+        orig_active_turn_id = _current_run_turn_id(disk)
+        orig_remote_unconfirmed = disk.get("remoteTurnConfirmedTerminal") is False
+        orig_stop_pending = _has_pending_stop(disk)
+        is_unix_disk = _is_unix_app_server(disk.get("backend"), disk.get("appServerUrl"))
+
         disk["state"] = "human_takeover"
-        disk["endedAt"] = takeover_ts
+        disk["phase"] = None
+        disk["committedResultRunId"] = None
+        if not was_already_terminal or orig_stop_pending or (is_unix_disk and orig_remote_unconfirmed):
+            disk["stopPending"] = True
+            disk["stopPendingRunId"] = disk.get("runId")
+        if orig_active_turn_id:
+            disk["lastTurnId"] = orig_active_turn_id
+            disk["lastTurnRunId"] = disk.get("runId")
+        if not is_unix_disk:
+            if "activeTurnId" in disk:
+                disk["activeTurnId"] = None
+        if not was_already_terminal or not disk.get("endedAt"):
+            disk["endedAt"] = takeover_ts
         disk["lastEventAt"] = takeover_ts
         disk["errorSummary"] = None
         if disk.get("childThreadId") and not disk.get("takeoverCommand"):
@@ -2673,39 +7046,42 @@ def cmd_takeover(args: argparse.Namespace) -> int:
     if updated is None:
         return _error_json("job_not_found", f"Job not found: {args.job_id}")
 
-    # Read PIDs from the locked post-update snapshot to avoid racing _mark_spawned
+    # Read PIDs & metadata from the locked post-update snapshot to avoid racing _mark_spawned
+    is_unix = _is_unix_app_server(updated.get("backend"), updated.get("appServerUrl"))
     child_pid = updated.get("childPid")
-    sup_pid = updated.get("supervisorPid")
-    repo_root = updated.get("repoRoot")
-    is_worktree = bool(updated.get("isWorktree"))
 
-    # STEP 2: Gracefully stop Codex child (SIGINT 2s -> SIGTERM 1s -> SIGKILL 0.5s)
-    child_stopped = terminate_pid_gracefully(
-        child_pid,
-        first_sig=signal.SIGINT,
-        wait_seconds=2.0,
-        fallback_sig=signal.SIGTERM,
-        fallback_wait=1.0,
-        force_sig=signal.SIGKILL,
-        force_wait=0.5,
+    probe_err: Optional[str] = None
+    remote_stopped = True
+    needs_stop_verification = (
+        (not was_already_terminal)
+        or orig_stop_pending
+        or (is_unix and orig_remote_unconfirmed)
     )
-    # Wait briefly for supervisor to finish cleanup naturally, then SIGTERM if stuck
-    if is_pid_alive(sup_pid):
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline and is_pid_alive(sup_pid):
-            time.sleep(0.05)
-        if is_pid_alive(sup_pid):
-            terminate_pid_gracefully(
-                sup_pid,
-                first_sig=signal.SIGTERM,
-                wait_seconds=1.0,
-                fallback_sig=signal.SIGKILL,
-                fallback_wait=0.5,
-            )
-
-    # STEP 3: Release repo lock AFTER marking human_takeover and stopping child
-    if not is_worktree and isinstance(repo_root, str) and repo_root:
-        release_repo_lock(delegations_dir, repo_root, args.job_id)
+    if not needs_stop_verification:
+        # Normal historical terminal takeover: NEVER signal any stale PID!
+        child_stopped = True
+    else:
+        # STEP 2 & 3: Attempt graceful JSON-RPC turn/interrupt + 3-state PID stop + manifest-locked
+        # handoff convergence + post-supervisor remote unix:// verify + fenced repo-lock release.
+        (
+            child_stopped,
+            _sup_stopped,
+            probe_err,
+            remote_stopped,
+            child_pid,
+            _fenced_out,
+        ) = _stop_job_processes_and_verify(
+            delegations_dir,
+            args.job_id,
+            updated,
+            is_unix=is_unix,
+            orig_active_turn_id=orig_active_turn_id,
+            orig_state=orig_state,
+            orig_stop_pending=orig_stop_pending,
+            child_wait_seconds=2.0,
+            include_force_kill_child=True,
+            sup_grace_wait=1.5,
+        )
 
     final_m = read_json_file(manifest_path_for(delegations_dir, args.job_id)) or updated
     final_m = sync_session_workdir(delegations_dir, args.job_id, final_m)
@@ -2714,6 +7090,48 @@ def cmd_takeover(args: argparse.Namespace) -> int:
     takeover_cmd = build_takeover_command(thread_id if isinstance(thread_id, str) else None)
 
     if args.exec_interactive:
+        if not child_stopped:
+            if is_unix and not remote_stopped:
+                return _error_json(
+                    "remote_turn_not_confirmed_stopped",
+                    (
+                        f"Refusing to exec interactive codex resume: remote unix:// turn for job '{args.job_id}' could not be confirmed stopped"
+                        + (f": {probe_err}" if probe_err else ".")
+                    ),
+                    exit_code=1,
+                    jobId=args.job_id,
+                    state=final_m.get("state"),
+                    childPid=child_pid,
+                    childStopped=False,
+                    takeoverCommand=takeover_cmd,
+                )
+            return _error_json(
+                "child_still_alive",
+                f"Refusing to exec interactive codex resume: old child process PID {child_pid} for job '{args.job_id}' is still alive.",
+                exit_code=1,
+                jobId=args.job_id,
+                state=final_m.get("state"),
+                childPid=child_pid,
+                childStopped=False,
+                takeoverCommand=takeover_cmd,
+            )
+        if final_m.get("managedWorktree"):
+            wt_ok, wt_reason = app_server_backend.validate_managed_worktree_path(
+                str(final_m.get("repoRoot") or ""),
+                delegations_dir,
+                args.job_id,
+                str(work_dir or ""),
+            )
+            if not wt_ok:
+                return _error_json(
+                    "invalid_managed_worktree",
+                    f"Managed worktree validation failed before interactive takeover for job '{args.job_id}': {wt_reason}",
+                    exit_code=1,
+                    jobId=args.job_id,
+                    workDir=work_dir,
+                    repoRoot=final_m.get("repoRoot"),
+                    reason=wt_reason,
+                )
         if not thread_id or not isinstance(thread_id, str):
             return _error_json(
                 "missing_thread_id",
@@ -2733,27 +7151,62 @@ def cmd_takeover(args: argparse.Namespace) -> int:
             build_child_codex_env(),
         )
 
-    _emit_json(
-        {
-            "ok": True,
-            "jobId": args.job_id,
-            "state": final_m.get("state"),
-            "childThreadId": thread_id,
-            "childStopped": child_stopped,
-            "workDir": work_dir,
-            "takeoverCommand": takeover_cmd,
-            "manifestPath": str(manifest_path_for(delegations_dir, args.job_id)),
-        }
-    )
+    payload: Dict[str, Any] = {
+        "ok": bool(child_stopped),
+        "jobId": args.job_id,
+        "state": final_m.get("state"),
+        "childThreadId": thread_id,
+        "childStopped": child_stopped,
+        "workDir": work_dir,
+        "takeoverCommand": takeover_cmd,
+        "manifestPath": str(manifest_path_for(delegations_dir, args.job_id)),
+    }
+    if not child_stopped:
+        if is_unix and not remote_stopped:
+            payload["error"] = "remote_turn_not_confirmed_stopped"
+            payload["message"] = (
+                f"Job '{args.job_id}' was marked human_takeover, but remote unix:// turn could not be confirmed stopped"
+                + (f": {probe_err}" if probe_err else ".")
+            )
+        else:
+            payload["error"] = "child_still_alive"
+            payload["message"] = (
+                f"Job '{args.job_id}' was marked human_takeover, but child process PID {child_pid} is still alive."
+            )
+        _emit_json(payload)
+        return 1
+    _emit_json(payload)
     return 0
 
 
+def _inspect_managed_worktree_dry_run(
+    repo_root: str,
+    delegations_dir: Path,
+    job_id: str,
+    worktree_path: str,
+) -> Tuple[bool, str]:
+    """Strictly read-only check sharing inspect_managed_worktree_for_cleanup with actual cleanup."""
+    return app_server_backend.inspect_managed_worktree_for_cleanup(
+        repo_root, delegations_dir, job_id, worktree_path
+    )
+
+
 def cmd_cleanup(args: argparse.Namespace) -> int:
+    try:
+        max_age_hours = _validate_finite_float(
+            "--max-age-hours", args.max_age_hours, min_value=0.0
+        )
+    except ValueError as exc:
+        return _error_json("invalid_argument", str(exc), exit_code=2)
+
     delegations_dir = get_delegations_dir()
-    max_age_sec = max(0.0, float(args.max_age_hours)) * 3600.0
-    now = now_utc()
+    max_age_sec = max_age_hours * 3600.0
+    dry_run = bool(args.dry_run)
 
     removed_jobs: List[str] = []
+    removed_worktrees: List[str] = []
+    preserved_worktrees: List[Dict[str, str]] = []
+    skipped_jobs: List[Dict[str, str]] = []
     kept_jobs = 0
     removed_locks: List[str] = []
 
@@ -2764,57 +7217,294 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 validate_job_id(job_id)
             except ValueError:
                 continue
+
+            if dry_run:
+                # Strictly read-only: NEVER call mutating reconcile_manifest_liveness
+                # and NEVER create/touch flock files, manifests, locks, or worktrees!
+                cur = read_json_file(entry)
+                if cur is None:
+                    continue
+                now = now_utc()
+                is_unix_cur = _is_unix_app_server(cur.get("backend"), cur.get("appServerUrl"))
+                if cur.get("state") in ACTIVE_STATES:
+                    if _is_manifest_process_alive(cur):
+                        kept_jobs += 1
+                        continue
+                    if cur.get("state") == "starting" and cur.get("supervisorPid") is None:
+                        start_ref = parse_iso(cur.get("lastEventAt")) or parse_iso(cur.get("startedAt"))
+                        if start_ref and (now - start_ref).total_seconds() < 2.0:
+                            kept_jobs += 1
+                            continue
+                    # Dead-supervisor active job: would be reconciled to failed at `now`
+                    if is_unix_cur and (
+                        cur.get("childThreadId")
+                        or cur.get("remoteTurnConfirmedTerminal") is False
+                        or bool(cur.get("remoteTurnSubmitUncertain"))
+                    ):
+                        cur_turn_id = _current_run_turn_id(cur)
+                        if _is_unix_turn_still_active_or_unknown(
+                            cur.get("appServerUrl"),
+                            cur.get("childThreadId"),
+                            cur_turn_id,
+                            pre_submit_turn_ids=cur.get("preSubmitTurnIds"),
+                            submit_uncertain=(
+                                bool(cur.get("remoteTurnSubmitUncertain")) and cur_turn_id is None
+                            ),
+                        ):
+                            kept_jobs += 1
+                            skipped_jobs.append(
+                                {"jobId": job_id, "reason": "remote_turn_not_confirmed_stopped"}
+                            )
+                            continue
+                    age_sec = 0.0
+                else:
+                    if cur.get("state") not in TERMINAL_STATES:
+                        kept_jobs += 1
+                        continue
+                    if _is_manifest_process_alive(cur):
+                        kept_jobs += 1
+                        continue
+                    if _has_pending_stop(cur) and is_unix_cur:
+                        cur_turn_id = _current_run_turn_id(cur)
+                        if _is_unix_turn_still_active_or_unknown(
+                            cur.get("appServerUrl"),
+                            cur.get("childThreadId"),
+                            cur_turn_id,
+                            pre_submit_turn_ids=cur.get("preSubmitTurnIds"),
+                            submit_uncertain=(
+                                bool(cur.get("remoteTurnSubmitUncertain")) and cur_turn_id is None
+                            ),
+                        ):
+                            kept_jobs += 1
+                            skipped_jobs.append(
+                                {"jobId": job_id, "reason": "remote_turn_not_confirmed_stopped"}
+                            )
+                            continue
+                    if (
+                        is_unix_cur
+                        and (
+                            cur.get("remoteTurnConfirmedTerminal") is False
+                            or bool(cur.get("remoteTurnSubmitUncertain"))
+                        )
+                        and _is_unix_turn_still_active_or_unknown(
+                            cur.get("appServerUrl"),
+                            cur.get("childThreadId"),
+                            _current_run_turn_id(cur),
+                            pre_submit_turn_ids=cur.get("preSubmitTurnIds"),
+                            submit_uncertain=(
+                                bool(cur.get("remoteTurnSubmitUncertain"))
+                                and _current_run_turn_id(cur) is None
+                            ),
+                        )
+                    ):
+                        kept_jobs += 1
+                        skipped_jobs.append(
+                            {"jobId": job_id, "reason": "remote_turn_not_confirmed_stopped"}
+                        )
+                        continue
+                    ref_dt = parse_iso(cur.get("endedAt")) or parse_iso(cur.get("lastEventAt"))
+                    if ref_dt is None:
+                        try:
+                            ref_dt = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
+                        except OSError:
+                            ref_dt = now
+                    age_sec = (now - ref_dt).total_seconds()
+
+                if age_sec < max_age_sec:
+                    kept_jobs += 1
+                    continue
+
+                if cur.get("managedWorktree"):
+                    wt_dir = cur.get("workDir")
+                    wt_repo = cur.get("repoRoot")
+                    if not (
+                        isinstance(wt_dir, str)
+                        and wt_dir
+                        and isinstance(wt_repo, str)
+                        and wt_repo
+                    ):
+                        reason = "invalid_worktree_metadata"
+                        preserved_worktrees.append(
+                            {
+                                "jobId": job_id,
+                                "workDir": str(wt_dir or ""),
+                                "reason": reason,
+                            }
+                        )
+                        skipped_jobs.append({"jobId": job_id, "reason": reason})
+                        kept_jobs += 1
+                        continue
+                    ok_wt, reason = app_server_backend.inspect_managed_worktree_for_cleanup(
+                        wt_repo, delegations_dir, job_id, wt_dir
+                    )
+                    if not ok_wt:
+                        preserved_worktrees.append(
+                            {
+                                "jobId": job_id,
+                                "workDir": str(wt_dir),
+                                "reason": reason,
+                            }
+                        )
+                        skipped_jobs.append({"jobId": job_id, "reason": reason})
+                        kept_jobs += 1
+                        continue
+                    removed_worktrees.append(str(Path(wt_dir).resolve()))
+
+                removed_jobs.append(job_id)
+                continue
+
             m = reconcile_manifest_liveness(delegations_dir, job_id)
             if m is None:
                 continue
             if m.get("state") in ACTIVE_STATES:
                 kept_jobs += 1
                 continue
-            ref_dt = parse_iso(m.get("endedAt")) or parse_iso(m.get("lastEventAt"))
-            if ref_dt is None:
-                try:
-                    ref_dt = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
-                except OSError:
-                    ref_dt = now
-            age_sec = (now - ref_dt).total_seconds()
-            if age_sec >= max_age_sec:
-                removed_jobs.append(job_id)
-                if not args.dry_run:
+            observed_round = m.get("round")
+            observed_run_id = m.get("runId")
+
+            # Hold external per-job flock BEFORE re-reading manifest & checking eligibility
+            with file_flock(manifest_lock_path_for(delegations_dir, job_id)):
+                cur = read_json_file(entry)
+                if cur is None:
+                    continue
+                if cur.get("state") not in TERMINAL_STATES:
+                    kept_jobs += 1
+                    continue
+                if cur.get("round") != observed_round or cur.get("runId") != observed_run_id:
+                    kept_jobs += 1
+                    continue
+                if _is_manifest_process_alive(cur):
+                    kept_jobs += 1
+                    continue
+                is_unix_cur = _is_unix_app_server(cur.get("backend"), cur.get("appServerUrl"))
+                if (
+                    is_unix_cur
+                    and (
+                        cur.get("remoteTurnConfirmedTerminal") is False
+                        or bool(cur.get("remoteTurnSubmitUncertain"))
+                        or _has_pending_stop(cur)
+                    )
+                    and _is_unix_turn_still_active_or_unknown(
+                        cur.get("appServerUrl"),
+                        cur.get("childThreadId"),
+                        _current_run_turn_id(cur),
+                        pre_submit_turn_ids=cur.get("preSubmitTurnIds"),
+                        submit_uncertain=(
+                            bool(cur.get("remoteTurnSubmitUncertain"))
+                            and _current_run_turn_id(cur) is None
+                        ),
+                    )
+                ):
+                    kept_jobs += 1
+                    skipped_jobs.append(
+                        {"jobId": job_id, "reason": "remote_turn_not_confirmed_stopped"}
+                    )
+                    continue
+
+                now = now_utc()
+                ref_dt = parse_iso(cur.get("endedAt")) or parse_iso(cur.get("lastEventAt"))
+                if ref_dt is None:
                     try:
-                        entry.unlink()
+                        ref_dt = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
                     except OSError:
-                        pass
-                    jdir = job_dir_for(delegations_dir, job_id)
-                    if jdir.is_dir():
-                        shutil.rmtree(str(jdir), ignore_errors=True)
-            else:
-                kept_jobs += 1
+                        ref_dt = now
+                age_sec = (now - ref_dt).total_seconds()
+                if age_sec < max_age_sec:
+                    kept_jobs += 1
+                    continue
+
+                if cur.get("managedWorktree"):
+                    wt_dir = cur.get("workDir")
+                    wt_repo = cur.get("repoRoot")
+                    if not (
+                        isinstance(wt_dir, str)
+                        and wt_dir
+                        and isinstance(wt_repo, str)
+                        and wt_repo
+                    ):
+                        reason = "invalid_worktree_metadata"
+                        preserved_worktrees.append(
+                            {
+                                "jobId": job_id,
+                                "workDir": str(wt_dir or ""),
+                                "reason": reason,
+                            }
+                        )
+                        skipped_jobs.append({"jobId": job_id, "reason": reason})
+                        kept_jobs += 1
+                        continue
+
+                    ok_wt, reason = app_server_backend.remove_managed_worktree(
+                        wt_repo,
+                        delegations_dir,
+                        job_id,
+                        wt_dir,
+                        force=False,
+                    )
+                    if not ok_wt:
+                        # PRESERVE BOTH worktree directory AND job manifest/job_dir!
+                        preserved_worktrees.append(
+                            {
+                                "jobId": job_id,
+                                "workDir": str(wt_dir),
+                                "reason": reason,
+                            }
+                        )
+                        skipped_jobs.append({"jobId": job_id, "reason": reason})
+                        kept_jobs += 1
+                        continue
+                    removed_worktrees.append(str(Path(wt_dir).resolve()))
+
+                if cur.get("controlSocketPath") and cur.get("controlSocketStat"):
+                    _try_unlink_control_socket(
+                        delegations_dir,
+                        job_id,
+                        str(cur["controlSocketPath"]),
+                        cur["controlSocketStat"],
+                        run_id=cur.get("runId"),
+                    )
+
+                removed_jobs.append(job_id)
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+                jdir = job_dir_for(delegations_dir, job_id)
+                if jdir.is_dir():
+                    shutil.rmtree(str(jdir), ignore_errors=True)
 
         locks_dir = delegations_dir / "locks"
         if locks_dir.is_dir():
             for lock_file in sorted(locks_dir.glob("*.lock")):
-                data = read_json_file(lock_file) or {}
-                if not _is_lock_holder_alive(delegations_dir, data):
-                    removed_locks.append(lock_file.name)
-                    if not args.dry_run:
+                if dry_run:
+                    if not lock_file.exists():
+                        continue
+                    data = read_json_file(lock_file) or {}
+                    if not _is_lock_holder_alive(delegations_dir, data):
+                        removed_locks.append(lock_file.name)
+                    continue
+                flock_file = locks_dir / f"{lock_file.name}.flock"
+                with file_flock(flock_file):
+                    if not lock_file.exists():
+                        continue
+                    data = read_json_file(lock_file) or {}
+                    if not _is_lock_holder_alive(delegations_dir, data):
+                        removed_locks.append(lock_file.name)
                         try:
                             lock_file.unlink()
                         except OSError:
                             pass
-            for flock_file in sorted(locks_dir.glob("*.lock.flock")):
-                companion = locks_dir / flock_file.name[:-len(".flock")]
-                if not companion.exists() and not args.dry_run:
-                    try:
-                        flock_file.unlink()
-                    except OSError:
-                        pass
+            # NEVER delete *.flock files (neither *.lock.flock nor job-*.flock)!
 
     _emit_json(
         {
             "ok": True,
-            "dryRun": bool(args.dry_run),
-            "maxAgeHours": args.max_age_hours,
+            "dryRun": dry_run,
+            "maxAgeHours": max_age_hours,
             "removedJobs": removed_jobs,
+            "removedWorktrees": removed_worktrees,
+            "preservedWorktrees": preserved_worktrees,
+            "skipped": skipped_jobs,
             "removedLocks": removed_locks,
             "keptJobs": kept_jobs,
         }
@@ -2832,6 +7522,7 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         job_id=args.job_id,
         round_num=args.round,
         cmd_json_path=Path(args.cmd_json),
+        expected_run_id=getattr(args, "run_id", None),
     )
 
 
@@ -2873,7 +7564,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_start.add_argument(
         "--effort",
-        help="Reasoning effort (low/medium/high/xhigh/max/ultra/persistent). Omit to inherit ~/.codex/config.toml.",
+        help=(
+            "Reasoning effort (low/medium/high/xhigh/max/ultra/persistent, or 'config'/'inherit'). "
+            "Omit to use AGY2CODEX_DEFAULT_EFFORT (if set) or inherit ~/.codex/config.toml."
+        ),
     )
     p_start.add_argument(
         "--fast",
@@ -2893,6 +7587,28 @@ def build_parser() -> argparse.ArgumentParser:
             f"~/.codex/config.toml). Omit to use agy2codex default ({DEFAULT_DELEGATE_SERVICE_TIER}, "
             "overridable via AGY2CODEX_DEFAULT_SERVICE_TIER)."
         ),
+    )
+    p_start.add_argument(
+        "--backend",
+        help=(
+            "Execution backend: 'app-server' or 'exec' "
+            "(default: AGY2CODEX_BACKEND env var or 'app-server')"
+        ),
+    )
+    p_start.add_argument(
+        "--app-server-url",
+        metavar="URL",
+        help=(
+            "Optional Codex app-server transport URL ('stdio://' default or "
+            "'unix:///path/to/socket')"
+        ),
+    )
+    p_start.add_argument(
+        "--disable-plugin",
+        action="append",
+        default=None,
+        metavar="PLUGIN_ID",
+        help="Record a disabled plugin preference for app-server turns (repeatable; app-server only; does not guarantee capability isolation)",
     )
     p_start.add_argument(
         "--mode",
@@ -2956,6 +7672,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.25,
         help="Manifest poll interval in seconds (default: 0.25)",
     )
+    p_wait.add_argument(
+        "--heartbeat",
+        type=float,
+        default=0.0,
+        help="Emit periodic compact progress lines to stderr every N seconds (default: 0 = disabled)",
+    )
     p_wait.set_defaults(func=cmd_wait)
 
     p_resume = sub.add_parser(
@@ -2964,6 +7686,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("job_id", help="Delegation job ID")
     p_resume.add_argument("--message", help="Inline reply message to Codex")
     p_resume.add_argument("--message-file", help="Path to file containing reply message")
+    p_resume.add_argument(
+        "--spec",
+        help="Alias for --message-file (path to file containing reply/follow-up spec)",
+    )
     p_resume.add_argument(
         "--model",
         help="Override model slug, alias, or 'config'/'inherit' for this round",
@@ -2991,6 +7717,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--image", action="append", default=[], help="Attach image file (repeatable)"
     )
     p_resume.add_argument(
+        "--app-server-url",
+        metavar="URL",
+        help="Override Codex app-server transport URL for this round ('stdio://' or 'unix:///path/to/socket')",
+    )
+    p_resume.add_argument(
+        "--disable-plugin",
+        action="append",
+        default=None,
+        metavar="PLUGIN_ID",
+        help="Replace disabled plugin preference for this app-server round (repeatable; app-server only; omit to preserve previous round; does not guarantee capability isolation)",
+    )
+    p_resume.add_argument(
+        "--clear-disabled-plugins",
+        action="store_true",
+        help="Explicitly clear carried-over disabledPluginIds (sends []) for this app-server round",
+    )
+    p_resume.add_argument(
         "--force",
         action="store_true",
         help="Allow resuming a job previously marked human_takeover",
@@ -3002,6 +7745,49 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max seconds to wait for child spawn (default: 10.0)",
     )
     p_resume.set_defaults(func=cmd_resume)
+
+    p_steer = sub.add_parser(
+        "steer",
+        help="Inject a live mid-turn steering message into an active app-server job",
+    )
+    p_steer.add_argument("job_id", help="Delegation job ID")
+    p_steer.add_argument("--message", help="Inline steering message")
+    p_steer.add_argument("--message-file", help="Path to file containing steering message")
+    p_steer.add_argument(
+        "--spec",
+        help="Alias for --message-file (path to file containing steering message)",
+    )
+    p_steer.add_argument(
+        "--image", action="append", default=[], help="Attach image file (repeatable)"
+    )
+    p_steer.add_argument(
+        "--timeout",
+        type=float,
+        default=10.0,
+        help="Control IPC timeout in seconds (default: 10.0)",
+    )
+    p_steer.set_defaults(func=cmd_steer)
+
+    p_watch = sub.add_parser(
+        "watch",
+        help="Stream live progress from stream.jsonl / events.jsonl until job finishes",
+    )
+    p_watch.add_argument("job_id", help="Delegation job ID")
+    p_watch.add_argument(
+        "--timeout", type=float, default=600.0, help="Timeout in seconds (default: 600)"
+    )
+    p_watch.add_argument(
+        "--poll-interval",
+        type=float,
+        default=0.25,
+        help="Polling interval in seconds (default: 0.25)",
+    )
+    p_watch.add_argument(
+        "--raw",
+        action="store_true",
+        help="Emit raw JSONL event lines verbatim instead of formatted progress",
+    )
+    p_watch.set_defaults(func=cmd_watch)
 
     p_cancel = sub.add_parser("cancel", help="Cancel a job and release its repo lock")
     p_cancel.add_argument("job_id", help="Delegation job ID")
@@ -3040,6 +7826,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sup.add_argument("--job-id", required=True)
     p_sup.add_argument("--round", type=int, required=True)
     p_sup.add_argument("--cmd-json", required=True)
+    p_sup.add_argument("--run-id", default=None)
     p_sup.set_defaults(func=cmd_supervise)
 
     return parser
