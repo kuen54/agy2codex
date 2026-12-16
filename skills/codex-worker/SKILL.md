@@ -1,31 +1,32 @@
 ---
 name: codex-worker
-description: Delegate implementation, UI engineering, refactoring, or coding subtasks to OpenAI Codex CLI via `agy2codex` (legacy alias: `delegate-codex`), manage multi-round Chain-of-Command handoffs, inspect live status, and verify results. Use when the user asks to delegate coding/UI/implementation work to Codex, asks Codex to build or fix something, or names a Codex model or reasoning effort (e.g. "让 codex 做", "交给 codex", "用 codex astra high", "codex sol", "delegate to codex", "agy2codex").
+description: Delegate implementation, UI engineering, refactoring, or coding subtasks to OpenAI Codex CLI via `agy2codex` (legacy alias: `delegate-codex`), manage multi-round Chain-of-Command handoffs, live-watch or steer `app-server` turns, inspect status, and verify results. Use when the user asks to delegate coding/UI/implementation work to Codex, asks Codex to build or fix something, or names a Codex model or reasoning effort (e.g. "让 codex 做", "交给 codex", "用 codex astra high", "codex sol", "delegate to codex", "agy2codex").
 ---
 
 # codex-worker
 
-Orchestrate OpenAI Codex CLI as a delegated coding worker from Antigravity (`agy`) using `agy2codex` (`~/.local/bin/agy2codex`; legacy backwards-compatibility alias: `delegate-codex`). You stay the architect, single point of contact with the user, and final verifier; Codex executes scoped coding/UI work non-interactively with persisted sessions.
+Orchestrate OpenAI Codex CLI as a delegated coding worker from Antigravity (`agy`) using `agy2codex` (`~/.local/bin/agy2codex`; legacy backwards-compatibility alias: `delegate-codex`). You stay the architect, single point of contact with the user, and final verifier; Codex executes scoped coding/UI work non-interactively with persisted sessions over either the `exec` or `app-server` v2 backend.
 
 ## Core Rules
 
 1. **Permission modes**:
-   - Default is `--mode yolo` (`--dangerously-bypass-approvals-and-sandbox`): full-speed non-interactive execution without approval deadlocks.
-   - Use `--mode workspace` (`-c approval_policy="never" --sandbox workspace-write`) when the user asks for lighter workspace-only sandboxing.
+   - Default is `--mode yolo` (`--dangerously-bypass-approvals-and-sandbox` on `exec`; `approvalPolicy="never"` + `danger-full-access` on `app-server`, where only `--mode yolo` auto-approves escalated approval requests): full-speed non-interactive execution without approval deadlocks.
+   - Use `--mode workspace` (`-c approval_policy="never" --sandbox workspace-write` on `exec`; `workspace-write` on `app-server`, where escalated permission/command/file approvals are **declined** rather than auto-approved) when the user asks for lighter workspace-only sandboxing.
    - Never pass `--ephemeral` (breaks session persistence and `codex resume` takeover) or `--full-auto`.
    - Always rely on Git (`baseCommit` is recorded automatically), repo single-writer locks (or `--worktree`), and explicit forbidden actions in the spec for safety.
 
 2. **Model, reasoning effort, & service tier (Fast mode)**:
    - **Default**: Omit `--model`, `--effort`, and `--fast` / `--service-tier`:
      - **Model**: `agy2codex` defaults to **`gpt-6.3-astra`** (passed explicitly via `-m gpt-6.3-astra` and preserved across `resume` rounds; overridable via `AGY2CODEX_DEFAULT_MODEL`, legacy fallback `DELEGATE_CODEX_DEFAULT_MODEL`, or set to `config`/`inherit` to follow `~/.codex/config.toml`). Do NOT hardcode a `--model` override unless the user asked for one or a task explicitly requires a different tier.
-     - **Reasoning effort**: Inherits `model_reasoning_effort` from `~/.codex/config.toml` (clamped gracefully if an inherited effort isn't supported by the resolved model).
-     - **Fast mode (`service_tier`) is OFF by default**: `agy2codex` explicitly passes `-c service_tier="default"` by default so `~/.codex/config.toml`'s `service_tier = "priority"` does **not** accidentally turn Fast mode on. **Do NOT pass `--fast` unless the user explicitly asks for Fast mode** (e.g., "用 fast 模式", "开启 fast", "fast mode").
+     - **Reasoning effort**: Optional default override via `AGY2CODEX_DEFAULT_EFFORT` (legacy fallback `DELEGATE_CODEX_DEFAULT_EFFORT`; accepts `low|medium|high|xhigh|max|ultra|config|inherit`). When unset (or set to `config`/`inherit`), inherits `model_reasoning_effort` from `~/.codex/config.toml` (clamped gracefully if an inherited effort isn't supported by the resolved model). On `resume`, prefers an explicit `--effort` flag and otherwise carries forward the previous round's effective effort.
+     - **Effort & Fast mode guidance**: Try `--effort medium` on well-scoped tasks with deterministic verification; keep `high` for complex concurrency, state-machine, cross-module, or final sign-off tasks. Keep `--fast` strictly opt-in for latency-sensitive interactive tasks when explicitly requested.
+     - **Fast mode (`service_tier`) is OFF by default**: `agy2codex` explicitly passes `-c service_tier="default"` (or `serviceTier="default"` on `app-server`) by default so `~/.codex/config.toml`'s `service_tier = "priority"` does **not** accidentally turn Fast mode on. **Do NOT pass `--fast` unless the user explicitly asks for Fast mode** (e.g., "用 fast 模式", "开启 fast", "fast mode").
    - **Opt-in Fast mode & tier overrides**:
-     - Pass `--fast` (or `--service-tier fast` / `--service-tier priority`) on `start` or `resume` when the user explicitly requests Fast mode (`-c service_tier="priority"`, preserved across subsequent `resume` rounds).
-     - Pass `--no-fast` (or `--service-tier standard|default|off|none`) to force standard tier (`-c service_tier="default"`), e.g., to turn Fast mode off on `resume` or override `AGY2CODEX_DEFAULT_SERVICE_TIER`.
-     - Pass `--service-tier flex` for flex tier, or `--service-tier config` (`inherit`) to inherit `~/.codex/config.toml`'s `service_tier` without passing `-c service_tier=...`.
+     - Pass `--fast` (or `--service-tier fast` / `--service-tier priority`) on `start` or `resume` when the user explicitly requests Fast mode (`service_tier="priority"`, preserved across subsequent `resume` rounds).
+     - Pass `--no-fast` (or `--service-tier standard|default|off|none`) to force standard tier (`service_tier="default"`), e.g., to turn Fast mode off on `resume` or override `AGY2CODEX_DEFAULT_SERVICE_TIER`.
+     - Pass `--service-tier flex` for flex tier, or `--service-tier config` (`inherit`) to inherit `~/.codex/config.toml`'s `service_tier` without overriding it.
      - Environment default override: `AGY2CODEX_DEFAULT_SERVICE_TIER` (fallback `DELEGATE_CODEX_DEFAULT_SERVICE_TIER`) accepts `fast`/`priority`, `flex`, `standard`/`default`/`off`/`none`, or `config`/`inherit`.
-   - **When unsure what models/efforts/tiers are configured**: Run `agy2codex models` (or `agy2codex models --json`) to inspect the effective `agy2codex` defaults (`defaultModel`, `defaultServiceTier`), `~/.codex/config.toml` settings (`codexConfigModel`, `defaultEffort`, `codexConfigServiceTier`), visible slugs from `~/.codex/models_cache.json`, supported reasoning efforts, and dynamic short aliases (`sol`, `astra`, `terra`, `luna`).
+   - **When unsure what models/efforts/tiers/backends are configured**: Run `agy2codex models` (or `agy2codex models --json`) to inspect effective `agy2codex` defaults (`defaultModel`, `defaultEffortOverride`, `defaultEffortSource`, `defaultServiceTier`, `defaultBackend`, `supportedBackends`), `~/.codex/config.toml` settings (`codexConfigModel`, `codexConfigEffort`, `codexConfigServiceTier`), visible slugs from `~/.codex/models_cache.json`, supported reasoning efforts, and dynamic short aliases (`sol`, `astra`, `terra`, `luna`).
    - **Natural-language mapping**: When the user explicitly specifies a model, effort, or Fast mode, map it directly:
      - "用 codex astra high" / "codex astra, high effort" → `--model astra --effort high`
      - "用 codex astra high fast 模式" / "codex fast" → `--model astra --effort high --fast` (or just `--fast` when model/effort omitted)
@@ -34,13 +35,35 @@ Orchestrate OpenAI Codex CLI as a delegated coding worker from Antigravity (`agy
      - "用 codex luna max" → `--model luna --effort max`
      - Pass `--model config` (or `inherit`) to follow `~/.codex/config.toml`'s `model`, or exact slugs like `gpt-6.3-astra` / `gpt-6.2-astra` directly via `--model <slug>`.
 
-3. **Zero-config parent lineage & Delegation Manifest v1**:
+3. **Backend selection (`exec` vs `app-server` v2)**:
+   - Default backend is `app-server` (Codex `app-server` v2 JSON-RPC 2.0 over `stdio://` with sub-second startup/teardown, `watch`, and live `steer`), overridable via `--backend exec|app-server` on `start` or `AGY2CODEX_BACKEND=exec`. `resume` automatically inherits the job's recorded `backend` (legacy pre-v2 manifests without `backend` default to `exec`).
+   - Use `--backend app-server` when you want the full `codex app-server` v2 JSON-RPC 2.0 integration:
+     - **Mid-flight steering**: inject corrections or extra constraints into a running turn via `agy2codex steer <jobId>` (`turn/steer`) without cancelling or losing context.
+     - **Live streaming**: tail real-time agent deltas, tool calls, plan/diff updates, token usage, and steer events via `agy2codex watch <jobId>`.
+     - **Shared daemon support (`app-server`-only)**: `--app-server-url <url>` (rejected under `--backend exec`) defaults to `stdio://` (isolated child process per round; `appServerUrl: null` in manifest) or accepts `unix:///path/to/socket` to connect to a shared `codex app-server` daemon.
+     - **Disabled-plugin preferences (`app-server`-only)**: pass repeatable `--disable-plugin <pluginId>` on `start` / `resume`, or `--clear-disabled-plugins` on `resume` to clear (`disabledPluginIds: []`). Both flags are rejected under `--backend exec`, and blank/whitespace plugin IDs are rejected. They forward `disabledPluginIds` and persist the disabled-plugin preference on the thread, **but per Codex `app-server` v2 schema (`ThreadResumeResponse`), the server may not currently filter all plugin capabilities based on this list alone — treat this as a persisted preference rather than a guaranteed hard capability isolation boundary**.
+     - **Graceful interrupt & identical takeover**: `cancel` and `takeover` send `turn/interrupt` over the round's unique private `0600` control socket (`control-<runId>.sock`, with a macOS `<=96`-byte `/tmp` fallback; IPC verifies `runId` + `expectedTurnId`) before falling back to signals, and interactive takeover uses the exact same `codex resume --all --include-non-interactive <childThreadId>` command.
+
+4. **Zero-config parent lineage & Delegation Manifest v1**:
    - `agy2codex` automatically reads `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_ROOT_CONVERSATION_ID`, and `ANTIGRAVITY_APP_DATA_DIR` from the environment, scrubs Antigravity secrets from the child Codex process, and writes live Delegation Manifest v1 files (`schemaVersion: 1`, `harness: "agy2codex"`) to `~/.gemini/antigravity-cli/delegations/<jobId>.json` so monitors like AGYMonitor link parent `AGY` and child `CDX` automatically.
+   - For **local execution results** (`done` / `need_parent_input` / `blocked` / `failed`), `phase: "finalizing"` may appear while `state` is still `"running"` (draining/closing), and terminal state is never published before process exit. By contrast, **external stop commands (`cancel` / `takeover`)** write the protected state (`cancelled` / `human_takeover`) immediately to fence against races, then stop the worker and verify `childStopped` before releasing the repo lock or launching `takeover --exec` (if stop is unconfirmed, the repo lock is kept and verification is required on retry).
    - Only pass `--parent` / `--root-parent` when running outside an Antigravity session or testing explicitly.
 
-4. **Single-writer safety**:
+5. **Single-writer safety & `--worktree` isolation**:
    - By default, `agy2codex start` acquires a repo-scoped single-writer lock (`~/.gemini/antigravity-cli/delegations/locks/`). If another active Codex job holds the repo lock, it fails fast naming the blocking `jobId`—never force-delete another live job's lock.
-   - Pass `--worktree` if you intentionally want Codex to run in an isolated managed Git worktree concurrently with other work in the same repository.
+   - Pass `--worktree` to run Codex in an isolated Git worktree concurrently with other work in the same repository (bypasses the repo single-writer lock on both backends):
+     - On `exec`: uses Codex CLI's `--worktree` checkout (discovered into `manifest.workDir`).
+     - On `app-server`: `agy2codex` creates a managed detached Git worktree under `<delegations_dir>/worktrees/<jobId>` (`isWorktree: true`, `managedWorktree: true`), leaves it intact on `done` so you can inspect/verify/merge `manifest.workDir`, and removes it **non-forcefully** on `agy2codex cleanup` (dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests so edits and commits are never lost).
+
+## Workflow & Review Speed Discipline
+
+Apply these habits to avoid wasted latency, context bloat, and serial bottlenecks:
+
+- **Lean review outputs**: For read-only code or design reviews, instruct Codex in the spec to report **ONLY net-new findings**, concrete `file:line` evidence, severity, and unverified items — never rewrite multi-thousand-word summaries every round.
+- **Scope checkpoints (~5–8 min / ~120k context)**: Treat ~5–8 minutes of active execution or ~120k context tokens as a checkpoint to split independent acceptance units cleanly. This prevents ~240k context bloat and slow context-compaction stalls. When a thread approaches compaction and the remaining tasks are independent, start a fresh thread with a short, crisp handoff instead of infinitely resuming one bloated thread.
+- **True `--worktree` parallelism**: Spawn concurrent `--worktree` jobs for genuinely independent modules rather than serializing them. Ensure explicit runtime isolation (separate build directories, ports, and simulators where applicable), always verify edits inside each job's `manifest.workDir`, and run integrated verification after merging.
+- **Role fit**: Avoid burning 3–4 serial read-only review rounds on slow Codex when faster Antigravity agents can handle initial review passes. Reserve Codex for core implementation, tricky migrations/concurrency fixes, or a crisp final sign-off.
+- **Automatic execution discipline**: Both `start` and `resume` prompt footers in `agy2codex` automatically remind Codex to batch independent reads/searches, cap verbose command output (expanding only on demand), and avoid tight `poll()` loops around builds/tests (using adequate yield/timeout and verifying exit codes). You do not need to duplicate that boilerplate in every spec.
 
 ## Standard Delegation Workflow
 
@@ -53,6 +76,7 @@ Write a self-contained spec (e.g. under your scratch directory or `/tmp/codex-sp
 
 ## Goal
 <Exact problem to solve, user-facing outcome, and acceptance criteria.>
+<!-- For read-only reviews: explicitly ask for ONLY net-new findings, file:line evidence, severity, and unverified items—no full summary rewrites. -->
 
 ## UI / Design Tokens & States (if applicable)
 - Palette / typography / spacing tokens (cite exact files or CSS variables)
@@ -76,28 +100,42 @@ Write a self-contained spec (e.g. under your scratch directory or `/tmp/codex-sp
 - `<exact lint or smoke check command>`
 ```
 
-### Step 2: Start and wait for the Codex job
+### Step 2: Start, observe/steer (optional), and wait for the Codex job
 
 ```bash
-# 1. Start (defaults to gpt-6.3-astra + config.toml reasoning effort + Fast mode OFF; add --model / --effort / --fast only if requested)
+# 1. Start (defaults to gpt-6.3-astra + config.toml effort + Fast mode OFF + app-server backend)
 agy2codex start \
   --repo /abs/path/to/repo \
   --spec /abs/path/to/spec.md \
   --title "Implement settings modal" \
-  [--model astra --effort high] \
+  [--backend exec|app-server] \
+  [--app-server-url stdio://|unix:///path/to/socket] \
+  [--disable-plugin <pluginId>] \
+  [--model astra --effort medium|high] \
   [--fast | --no-fast | --service-tier fast|priority|flex|standard|config] \
   [--mode yolo|workspace] \
   [--worktree] \
   [--image /abs/path/to/mockup.png]
 
-# 2. Wait for terminal state (prints combined manifest + parsed result + gitDiffStat JSON)
-agy2codex wait <jobId> --timeout 600
+# 2. Wait for terminal state (recommended: --timeout 1800; CLI default remains 600)
+#    Optional --heartbeat <sec> writes compact single-line progress to stderr ONLY while stdout stays a single JSON object.
+agy2codex wait <jobId> --timeout 1800 --heartbeat 60
 ```
 
-- `start` returns fast (~1–5s) with `{jobId, harness, state, childThreadId, childPid, repoRoot, workDir, isWorktree, manifestPath, jobDir}` once Codex emits `thread.started` (for `--worktree`, `workDir` resolves to the created `~/.codex/worktrees/...` checkout while `repoRoot` stays the main repository).
-- `wait` blocks cleanly until the job reaches a terminal state (`done`, `need_parent_input`, `blocked`, `failed`, `human_takeover`, `cancelled`).
+- `start` returns fast (~1–5s) with `{jobId, harness, backend, state, childThreadId, childPid, repoRoot, workDir, isWorktree, managedWorktree, manifestPath, jobDir}` once Codex reports the thread started (for `--worktree`, `workDir` resolves to the created checkout while `repoRoot` stays the main repository).
+- `wait` blocks cleanly until the job reaches a terminal state (`done`, `need_parent_input`, `blocked`, `failed`, `human_takeover`, `cancelled`), returning combined manifest + parsed `result` + `gitDiffStat` JSON on `stdout` (when Codex exits cleanly and commits a schema-valid `{"status": "failed", ...}` payload matching `committedResultRunId == runId`, `wait` returns that structured `result` object; for uncommitted execution failures—process crash, non-zero exit, `turn.failed`, or missing/invalid/unmatched result—and external stops `cancelled` / `human_takeover`, `wait` returns `result: null` and never leaks a rejected or stale `done` payload):
   - Exit code `0`: `done`, `need_parent_input`, or `human_takeover` (normal control-flow handoffs).
-  - Exit code non-zero: `failed`, `blocked`, `cancelled`, or timeout (`124`).
+  - Exit code `1` / `2` / `3`: `failed` / `blocked` / `cancelled`.
+  - Exit code `124`: **Wait window expired only — the Codex job is still running!** Do NOT panic or cancel; simply run `agy2codex wait <jobId> --timeout 1800` again. Make sure your outer tool notification timeout covers `--timeout`.
+- **Optional live streaming & mid-flight steering (`app-server` backend)**:
+  ```bash
+  # Live stream agent deltas, tool calls, plan/diff updates, token usage, and steer events
+  agy2codex watch <jobId> [--timeout 1800] [--raw]
+
+  # Inject a mid-flight correction/constraint into an active app-server turn without cancelling
+  agy2codex steer <jobId> --message "Keep the existing public signature intact and add a regression test."
+  # Also supports --message-file <path>, --spec <path>, and repeatable --image <path>
+  ```
 - You can also inspect jobs anytime via `agy2codex status <jobId>` or `agy2codex list --active`.
 
 ### Step 3: Chain-of-Command Escalation (`need_parent_input`)
@@ -110,9 +148,10 @@ When `wait` returns `state: "need_parent_input"`:
 2. **Resolve autonomously whenever possible**: If the question is technical, architectural within existing codebase conventions, or answerable by inspecting files/docs/tests, inspect the codebase yourself and reply via:
    ```bash
    agy2codex resume <jobId> --message "<clear, decisive answer and any updated constraints>"
-   agy2codex wait <jobId> --timeout 600
+   agy2codex wait <jobId> --timeout 1800
    ```
-   (Use `--message-file <path>` for long replies; optionally attach `--image` or adjust `--model`/`--effort`/`--fast`/`--no-fast`/`--service-tier`.)
+   - For long follow-ups or follow-up specs, use `--spec <path>` or `--message-file <path>` (`--spec` is an alias for `--message-file`; they are mutually exclusive with each other, and either can be combined with inline `--message`).
+   - `resume` automatically inherits the job's `backend` (`exec` or `app-server`), previous model/effort/tier, and `disabledPluginIds`; you may optionally attach `--image` or override `--model`/`--effort`/`--fast`/`--no-fast`/`--service-tier`, or (under `app-server` only) pass `--disable-plugin` / `--clear-disabled-plugins` (`disabledPluginIds: []`).
 3. **Escalate to the human user ONLY when**:
    - The decision involves a genuine **product/UX trade-off** or ambiguous user requirement not settled by existing code/docs;
    - The next step requires a **destructive or irreversible action** outside the agreed spec; or
@@ -121,7 +160,7 @@ When `wait` returns `state: "need_parent_input"`:
 
 ### Step 4: `human_takeover` Rule (HARD STOP)
 
-If the user runs `agy2codex takeover <jobId>` (e.g., from AGYMonitor's "Copy Takeover Command" or directly in terminal), the manifest atomically flips to `state: "human_takeover"` before Codex receives `SIGINT`.
+If the user runs `agy2codex takeover <jobId>` (e.g., from AGYMonitor's "Copy Takeover Command" or directly in terminal), the manifest atomically flips to `state: "human_takeover"` immediately to fence against races, then stops Codex (via graceful `turn/interrupt` over the private control socket on `app-server`, then signal fallback if needed) and verifies `childStopped` before releasing the repo lock or launching `takeover --exec` (if stop is unconfirmed, the repo lock is kept and verification is required on retry).
 
 When `wait` or `status` reports `state: "human_takeover"`:
 - **IMMEDIATELY STOP** editing files in that repository.
@@ -137,12 +176,14 @@ Never accept Codex's `status: "done"` on faith. Before reporting completion to t
 
 ## Lifecycle Utilities
 
-- `agy2codex models [--json]`: Show effective `agy2codex` default model & service tier, `config.toml` defaults, visible models, reasoning efforts, and short aliases.
+- `agy2codex models [--json]`: Show effective `agy2codex` default model, effort override/source, service tier, default/supported backends, `config.toml` defaults, visible models, reasoning efforts, and short aliases.
 - `agy2codex status <jobId>`: Current manifest JSON (with live PID health check).
 - `agy2codex list [--active] [--parent <id>]`: List tracked jobs.
-- `agy2codex cancel <jobId>`: Mark `cancelled`, stop Codex cleanly, and release the repo lock.
-- `agy2codex takeover <jobId> [--exec]`: Safely mark `human_takeover`, stop Codex without waking a retry loop, and print (or `--exec`) `codex resume --all --include-non-interactive <childThreadId>`.
-- `agy2codex cleanup [--max-age-hours 24]`: Prune old finished manifests and job artifacts.
+- `agy2codex watch <jobId> [--timeout <sec>] [--raw]`: Stream live deltas, tool calls, plan/diff updates, token usage, and steer events from `stream.jsonl` / `events.jsonl`.
+- `agy2codex steer <jobId> (--message ... | --message-file ... | --spec ...) [--image ...]`: Inject mid-flight `turn/steer` input into an active `app-server` turn.
+- `agy2codex cancel <jobId>`: Immediately write protected `cancelled` state to fence against races, stop Codex cleanly (`turn/interrupt` on `app-server` before signal fallback), and verify `childStopped` before releasing the repo lock (if unconfirmed, keep the lock and verify on retry).
+- `agy2codex takeover <jobId> [--exec]`: Immediately write protected `human_takeover` state to fence against races, stop Codex cleanly without waking a retry loop, and verify `childStopped` before releasing the repo lock or launching `--exec` into `codex resume --all --include-non-interactive <childThreadId>` (if unconfirmed, keep the lock and verify on retry).
+- `agy2codex cleanup [--max-age-hours 24] [--dry-run]`: Prune old finished manifests, job artifacts, stale locks, and expired `app-server` managed worktrees **non-forcefully** (dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests so edits and commits are never lost).
 
 ## AGY Swarm Discipline
 
