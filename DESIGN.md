@@ -76,7 +76,7 @@ Override the store location with `AGY2CODEX_DIR` (legacy fallback: `DELEGATE_COD
 
 ### `exec` Backend (Fallback)
 - Runs `codex exec` / `codex exec resume` without `--ephemeral` using `--json`, `--output-schema`, and `-o <round-N-result.json>`.
-- Execution-discipline footers (`PROTOCOL_EXECUTION_DISCIPLINE`) are appended to both `start` and `resume` prompts to enforce batched parallel reads/searches, capped command output, running only spec-requested verification commands (no unrequested ad-hoc `/tmp` compile/render harnesses), and adequate `yield_time_ms` (`60000`–`120000`) instead of tight `poll()` loops.
+- Quality-first execution footers (`PROTOCOL_EXECUTION_DISCIPLINE`) are appended to both `start` and `resume` prompts to prioritize thorough context reading and edge-case verification while keeping lossless tool latency (`yield_time_ms` `60000`–`120000` instead of tight `poll()` loops, and not spinning on broken throwaway `/tmp` scripts).
 - `AGY2CODEX_DEFAULT_EFFORT` (legacy fallback `DELEGATE_CODEX_DEFAULT_EFFORT`) overrides the default reasoning effort (`low|medium|high|xhigh|max|ultra|config|inherit`); when unset, inherits `~/.codex/config.toml`.
 
 ### `app-server` v2 Backend (Default, `src/app_server_backend.py`)
@@ -85,7 +85,7 @@ Override the store location with `AGY2CODEX_DIR` (legacy fallback: `DELEGATE_COD
   - `unix:///path/to/socket` (`--app-server-url`, `app-server`-only): connects to an existing shared `codex app-server` daemon and records the custom URL in `manifest.appServerUrl`.
 - **Lifecycle**:
   1. `initialize` (`clientInfo: {name: "agy2codex", version: "2.0.0"}`, `capabilities: {experimentalApi: true}`) + `initialized` notification.
-  2. `thread/start` (round 1, `ephemeral: false`) or `thread/resume` (round 2+, reusing `childThreadId`), forwarding `developerInstructions` (`PROTOCOL_DEVELOPER_INSTRUCTIONS`) so execution discipline (batched reads, no unrequested `/tmp` harnesses, no short `poll()` loops) is enforced at developer priority rather than diluted at the end of a long spec.
+  2. `thread/start` (round 1, `ephemeral: false`) or `thread/resume` (round 2+, reusing `childThreadId`), forwarding `developerInstructions` (`PROTOCOL_DEVELOPER_INSTRUCTIONS`) to anchor role boundaries, output quality first (thorough reading & edge-case verification over rushing), and lossless tool latency (`yield_time_ms` `60000`–`120000`, avoiding broken `/tmp` spin loops) at developer priority.
   3. `turn/start` passing `input` (text + `localImage` items), `cwd`, `model`, `effort`, `serviceTier`, `approvalPolicy`, `sandboxPolicy`, `outputSchema` (`src/result.schema.json`), and optional `disabledPluginIds` (from repeatable `--disable-plugin <pluginId>`, or explicit `[]` via `--clear-disabled-plugins`; both `app-server`-only, blank/whitespace IDs rejected). Forwarding `disabledPluginIds` persists the disabled-plugin preference on the thread, **but per Codex `app-server` v2 schema (`ThreadResumeResponse`), the server may not currently filter all plugin capabilities based on this list alone — treat it as a persisted preference rather than a guaranteed hard capability isolation boundary**.
 - **Non-blocking ServerRequest Handler**: Automatically answers bidirectional server requests so headless turns never deadlock:
   - `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` (and legacy `execCommandApproval` / `applyPatchApproval`): only `--mode yolo` auto-approves (`accept`); `--mode workspace` **declines** escalated command and file-change approvals.

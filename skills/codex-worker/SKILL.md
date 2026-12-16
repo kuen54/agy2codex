@@ -16,11 +16,13 @@ Orchestrate OpenAI Codex CLI as a delegated coding worker from Antigravity (`agy
    - Always rely on Git (`baseCommit` is recorded automatically), repo single-writer locks (or `--worktree`), and explicit forbidden actions in the spec for safety.
 
 2. **Model, reasoning effort, & service tier (Fast mode)**:
-   - **Default & Dynamic Effort Selection**:
+   - **Default & Quality-First Effort Policy**:
      - **Model**: Omit `--model` unless the user asked for one or a task explicitly requires a different tier. `agy2codex` defaults to **`gpt-6.3-astra`** (passed explicitly and preserved across `resume` rounds; overridable via `AGY2CODEX_DEFAULT_MODEL`, legacy fallback `DELEGATE_CODEX_DEFAULT_MODEL`, or `config`/`inherit` for `~/.codex/config.toml`).
-     - **Reasoning effort — decide dynamically per task**: When the user does NOT explicitly specify an effort, **do NOT blindly omit `--effort`** if `~/.codex/config.toml` defaults to `high` (which is ~4–5× slower on straightforward tasks). Instead, dynamically pick `--effort` on `start` based on task complexity:
-       - **Pass `--effort medium`** (~2–4 min, batched tool calls): well-scoped UI polish / component tweaks / straightforward feature implementation with explicit Allowed Files and deterministic verification; targeted bug or P1 follow-up remediation rounds; read-only design consultations; targeted sign-off re-reviews.
-       - **Pass `--effort high`** (~8–13 min): tricky concurrency, locking, state-machine, or protocol engineering; subtle cross-module migrations/refactors; first-pass holistic adversarial audits where missing subtle edge cases is expensive.
+     - **Reasoning effort — output quality comes first (default `high`)**: Empirical traces show `gpt-6.3-astra` at `--effort medium` drops reasoning depth by ~20–25× and causes subtle implementation bugs, shallow UI/motion work, and multi-round rework. Never trade away reasoning quality for speed:
+       - **Use `high` (default)** for ALL code implementation, UI/animation/layout engineering, performance work, bug fixes, refactors, code/design audits, and **all `resume` follow-up / review-fix rounds** (omit `--effort` when `~/.codex/config.toml` already defaults to `high`, or pass `--effort high` explicitly if unsure).
+       - **Never downgrade effort on `resume`**: Follow-up fix rounds must keep the original round's `high` effort (or upgrade to `high`), never drop to `medium`.
+       - **Only use `--effort medium`** for strictly zero-logic-risk tasks (pure read-only Q&A/brainstorming, docs/copy/comment edits) OR when the user explicitly requests `medium`.
+       - **Swarm propagation rule**: Whenever the user or coordinator specifies an effort policy (e.g. "all astra agents use high"), every Swarm worker MUST propagate it verbatim and never silently downgrade to `medium`.
        - (CLI fallback when `--effort` is omitted: uses `AGY2CODEX_DEFAULT_EFFORT` / `DELEGATE_CODEX_DEFAULT_EFFORT` if set, otherwise inherits `~/.codex/config.toml`, clamping gracefully if unsupported. On `resume`, prefers an explicit `--effort` flag and otherwise carries forward the previous round's effective effort.)
      - **Fast mode (`service_tier`) is OFF by default**: `agy2codex` explicitly passes `-c service_tier="default"` (or `serviceTier="default"` on `app-server`) by default so `~/.codex/config.toml`'s `service_tier = "priority"` does **not** accidentally turn Fast mode on. **Do NOT pass `--fast` unless the user explicitly asks for Fast mode** (e.g., "用 fast 模式", "开启 fast", "fast mode").
    - **Opt-in Fast mode & tier overrides**:
@@ -57,17 +59,17 @@ Orchestrate OpenAI Codex CLI as a delegated coding worker from Antigravity (`agy
      - On `exec`: uses Codex CLI's `--worktree` checkout (discovered into `manifest.workDir`).
      - On `app-server`: `agy2codex` creates a managed detached Git worktree under `<delegations_dir>/worktrees/<jobId>` (`isWorktree: true`, `managedWorktree: true`), leaves it intact on `done` so you can inspect/verify/merge `manifest.workDir`, and removes it **non-forcefully** on `agy2codex cleanup` (dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests so edits and commits are never lost).
 
-## Workflow & Review Speed Discipline
+## Workflow & Lossless Speed Discipline
 
-Apply these habits to avoid wasted latency, context bloat, and serial bottlenecks:
+Optimize wall-clock speed **without sacrificing output quality** (never lower reasoning effort or discourage thorough reading/verification to save seconds):
 
 - **Lean review outputs**: For read-only code or design reviews, instruct Codex in the spec to report **ONLY net-new findings**, concrete `file:line` evidence, severity, and unverified items — never rewrite multi-thousand-word summaries every round.
 - **Scope checkpoints (~5–8 min / ~120k context)**: Treat ~5–8 minutes of active execution or ~120k context tokens as a checkpoint to split independent acceptance units cleanly. This prevents ~240k context bloat and slow context-compaction stalls. When a thread approaches compaction and the remaining tasks are independent, start a fresh thread with a short, crisp handoff instead of infinitely resuming one bloated thread.
-- **Default to concurrent `--worktree` for independent modules/phases**: Whenever work breaks into **2+ independent modules or phases with disjoint file sets** (e.g., Plan Tab vs Live Tab, frontend vs backend, separate UI cards) that do NOT depend on uncommitted edits from each other, **default to launching them concurrently with `--worktree`** instead of serializing Phase A → Phase B:
+- **Default to concurrent `--worktree` for independent modules/phases**: Whenever work breaks into **2+ independent modules or phases with disjoint file sets** (e.g., Plan Tab vs Live Tab, frontend vs backend, separate UI cards) that do NOT depend on uncommitted edits from each other, **default to launching them concurrently with `--worktree`** (keeping `high` effort on each) instead of serializing Phase A → Phase B:
   ```bash
-  # Launch independent modules back-to-back in isolated worktrees
-  agy2codex start --repo /abs/path/to/repo --worktree --effort medium --spec /tmp/spec-a.md --title "Module A"
-  agy2codex start --repo /abs/path/to/repo --worktree --effort medium --spec /tmp/spec-b.md --title "Module B"
+  # Launch independent modules back-to-back in isolated worktrees (quality-first default: high effort)
+  agy2codex start --repo /abs/path/to/repo --worktree --spec /tmp/spec-a.md --title "Module A"
+  agy2codex start --repo /abs/path/to/repo --worktree --spec /tmp/spec-b.md --title "Module B"
   # Wait for both in parallel (separate background tool calls), then audit each manifest.workDir,
   # merge/apply patches back to the main checkout, run integrated verification, and prune via cleanup.
   ```
@@ -76,7 +78,7 @@ Apply these habits to avoid wasted latency, context bloat, and serial bottleneck
   2. Phase B depends on Phase A's **uncommitted** edits (worktrees cut from `HEAD` and cannot see dirty main-checkout edits); or
   3. Multiple concurrent jobs contend on a single un-isolated global runtime (e.g., one shared iOS Simulator or fixed dev port) unless tests are isolated or sequenced.
 - **Role fit**: Avoid burning 3–4 serial read-only review rounds on slow Codex when faster Antigravity agents can handle initial review passes. Reserve Codex for core implementation, tricky migrations/concurrency fixes, or a crisp final sign-off.
-- **Automatic execution discipline (`developerInstructions` + footers)**: Under `app-server`, `agy2codex` sends high-priority `developerInstructions` on `thread/start` and `thread/resume` (and appends the same rules to `exec` footers) enforcing: (a) batched parallel reads/searches with capped output, (b) running ONLY the spec's deterministic verification commands (no unrequested ad-hoc `/tmp` compile/render harnesses), and (c) adequate `yield_time_ms` (`60000`–`120000`) for builds/tests instead of short `poll()` loops. You do not need to duplicate that boilerplate in every spec.
+- **Automatic quality-first contract (`developerInstructions` + footers)**: Under `app-server`, `agy2codex` sends `developerInstructions` on `thread/start` and `thread/resume` (and appends the contract to `exec` footers) anchoring: (a) worker role boundaries (`need_parent_input`, never talk to human directly), (b) output quality first — complete context reading and thorough edge-case verification over rushing, and (c) lossless tool latency (adequate `yield_time_ms` `60000`–`120000` for builds/tests instead of short `poll()` loops, and not spinning on broken throwaway `/tmp` scripts). You do not need to duplicate that boilerplate in every spec.
 
 ## Standard Delegation Workflow
 
