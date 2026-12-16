@@ -2092,6 +2092,7 @@ class TestStdioAppServerIntegration(unittest.TestCase):
             images=(str(img_path),),
             output_schema=self.schema,
             disabled_plugin_ids=["plugin.noisy"],
+            developer_instructions="Batch reads and avoid ad-hoc /tmp harnesses.",
             env=self._make_env("happy_full"),
         )
         res = asb.run_app_server_round(
@@ -2152,6 +2153,12 @@ class TestStdioAppServerIntegration(unittest.TestCase):
         init_params = rpcs[0]["params"]
         self.assertEqual(init_params["clientInfo"]["name"], "agy2codex")
         self.assertTrue(init_params["capabilities"]["experimentalApi"])
+
+        thread_params = rpcs[2]["params"]
+        self.assertEqual(
+            thread_params["developerInstructions"],
+            "Batch reads and avoid ad-hoc /tmp harnesses.",
+        )
 
         turn_params = rpcs[3]["params"]
         self.assertEqual(turn_params["outputSchema"], self.schema)

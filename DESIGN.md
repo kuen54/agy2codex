@@ -74,18 +74,18 @@ Override the store location with `AGY2CODEX_DIR` (legacy fallback: `DELEGATE_COD
 - **`resume`** automatically inherits `manifest["backend"]` (defaulting to `"exec"` for legacy manifests), plus `appServerUrl` and `disabledPluginIds` unless explicitly overridden (pass `--clear-disabled-plugins` under `app-server` to forward `disabledPluginIds: []` and clear inherited values).
 - **`models [--json]`** reports `defaultBackend`, `supportedBackends` (`["exec", "app-server"]`), `defaultEffortOverride`, `defaultEffortSource`, and `codexConfigEffort` alongside model/tier metadata.
 
-### `exec` Backend (Default)
+### `exec` Backend (Fallback)
 - Runs `codex exec` / `codex exec resume` without `--ephemeral` using `--json`, `--output-schema`, and `-o <round-N-result.json>`.
-- Execution-discipline footers (`PROTOCOL_EXECUTION_DISCIPLINE`) are appended to both `start` and `resume` prompts to encourage batched reads/searches, capped command output, adequate build/test yields, and avoiding tight `poll()` loops.
+- Execution-discipline footers (`PROTOCOL_EXECUTION_DISCIPLINE`) are appended to both `start` and `resume` prompts to enforce batched parallel reads/searches, capped command output, running only spec-requested verification commands (no unrequested ad-hoc `/tmp` compile/render harnesses), and adequate `yield_time_ms` (`60000`–`120000`) instead of tight `poll()` loops.
 - `AGY2CODEX_DEFAULT_EFFORT` (legacy fallback `DELEGATE_CODEX_DEFAULT_EFFORT`) overrides the default reasoning effort (`low|medium|high|xhigh|max|ultra|config|inherit`); when unset, inherits `~/.codex/config.toml`.
 
-### `app-server` v2 Backend (`src/app_server_backend.py`)
+### `app-server` v2 Backend (Default, `src/app_server_backend.py`)
 - **Transport**: Newline-delimited JSON-RPC 2.0 over either:
   - `stdio://` (default): spawns `[codex_bin, "app-server", "--listen", "stdio://"]` with scrubbed environment variables per round (`manifest.appServerUrl` remains `null`).
   - `unix:///path/to/socket` (`--app-server-url`, `app-server`-only): connects to an existing shared `codex app-server` daemon and records the custom URL in `manifest.appServerUrl`.
 - **Lifecycle**:
   1. `initialize` (`clientInfo: {name: "agy2codex", version: "2.0.0"}`, `capabilities: {experimentalApi: true}`) + `initialized` notification.
-  2. `thread/start` (round 1, `ephemeral: false`) or `thread/resume` (round 2+, reusing `childThreadId`).
+  2. `thread/start` (round 1, `ephemeral: false`) or `thread/resume` (round 2+, reusing `childThreadId`), forwarding `developerInstructions` (`PROTOCOL_DEVELOPER_INSTRUCTIONS`) so execution discipline (batched reads, no unrequested `/tmp` harnesses, no short `poll()` loops) is enforced at developer priority rather than diluted at the end of a long spec.
   3. `turn/start` passing `input` (text + `localImage` items), `cwd`, `model`, `effort`, `serviceTier`, `approvalPolicy`, `sandboxPolicy`, `outputSchema` (`src/result.schema.json`), and optional `disabledPluginIds` (from repeatable `--disable-plugin <pluginId>`, or explicit `[]` via `--clear-disabled-plugins`; both `app-server`-only, blank/whitespace IDs rejected). Forwarding `disabledPluginIds` persists the disabled-plugin preference on the thread, **but per Codex `app-server` v2 schema (`ThreadResumeResponse`), the server may not currently filter all plugin capabilities based on this list alone — treat it as a persisted preference rather than a guaranteed hard capability isolation boundary**.
 - **Non-blocking ServerRequest Handler**: Automatically answers bidirectional server requests so headless turns never deadlock:
   - `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` (and legacy `execCommandApproval` / `applyPatchApproval`): only `--mode yolo` auto-approves (`accept`); `--mode workspace` **declines** escalated command and file-change approvals.

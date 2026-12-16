@@ -969,6 +969,7 @@ class AppServerClient:
         sandbox: Optional[str] = None,
         service_tier: Optional[str] = None,
         config: Optional[Dict[str, Any]] = None,
+        developer_instructions: Optional[str] = None,
         ephemeral: bool = False,
         *,
         timeout: float = 30.0,
@@ -986,6 +987,8 @@ class AppServerClient:
             params["serviceTier"] = service_tier
         if config is not None:
             params["config"] = config
+        if isinstance(developer_instructions, str) and developer_instructions.strip():
+            params["developerInstructions"] = developer_instructions.strip()
         if ephemeral:
             params["ephemeral"] = True
 
@@ -1007,6 +1010,7 @@ class AppServerClient:
         sandbox: Optional[str] = None,
         service_tier: Optional[str] = None,
         config: Optional[Dict[str, Any]] = None,
+        developer_instructions: Optional[str] = None,
         *,
         timeout: float = 30.0,
     ) -> Tuple[str, Dict[str, Any]]:
@@ -1023,6 +1027,8 @@ class AppServerClient:
             params["serviceTier"] = service_tier
         if config is not None:
             params["config"] = config
+        if isinstance(developer_instructions, str) and developer_instructions.strip():
+            params["developerInstructions"] = developer_instructions.strip()
 
         resp = self.request("thread/resume", params, timeout=timeout)
         if not isinstance(resp, dict):
@@ -3842,6 +3848,7 @@ class AppServerRoundConfig:
     output_schema: Optional[Dict[str, Any]] = None
     output_schema_path: Optional[Path] = None
     disabled_plugin_ids: Optional[List[str]] = None
+    developer_instructions: Optional[str] = None
     config_overrides: Optional[Dict[str, Any]] = None
     ephemeral: bool = False
     listen_url: str = "stdio://"
@@ -4444,6 +4451,7 @@ def run_app_server_round(
                     sandbox=sandbox,
                     service_tier=config.service_tier,
                     config=config.config_overrides,
+                    developer_instructions=config.developer_instructions,
                     timeout=config.rpc_timeout,
                 )
             else:
@@ -4454,6 +4462,7 @@ def run_app_server_round(
                     sandbox=sandbox,
                     service_tier=config.service_tier,
                     config=config.config_overrides,
+                    developer_instructions=config.developer_instructions,
                     ephemeral=config.ephemeral,
                     timeout=config.rpc_timeout,
                 )
