@@ -909,13 +909,20 @@ class TestRepoLockAndJsonlParsing(unittest.TestCase):
         for text in (
             dc.PROTOCOL_FOOTER_START,
             dc.PROTOCOL_FOOTER_RESUME,
-            dc.PROTOCOL_DEVELOPER_INSTRUCTIONS,
         ):
-            self.assertIn("Batch independent file reads", text)
-            self.assertIn("cap verbose command output", text)
-            self.assertIn("ad-hoc `/tmp`", text)
+            self.assertIn("Output quality comes first", text)
+            self.assertIn("thoroughly before editing", text)
             self.assertIn("yield_time_ms", text)
             self.assertIn("verify exit codes", text)
+            self.assertNotIn("Run ONLY", text)
+            self.assertNotIn("cap verbose command output", text)
+
+        dev = dc.PROTOCOL_DEVELOPER_INSTRUCTIONS
+        self.assertIn("DELEGATION CONTRACT", dev)
+        self.assertIn("Output quality first", dev)
+        self.assertIn("yield_time_ms", dev)
+        self.assertNotIn("Run ONLY", dev)
+        self.assertNotIn("cap verbose command output", dev)
 
 
 class TestMockCodexLifecycle(unittest.TestCase):
@@ -2347,7 +2354,7 @@ class TestMockCodexLifecycle(unittest.TestCase):
         dumped = prompt_dump.read_text(encoding="utf-8")
         self.assertIn("Spec body from --spec file", dumped)
         self.assertIn("Inline note for beta.txt", dumped)
-        self.assertIn("Batch independent file reads", dumped)
+        self.assertIn("Output quality comes first", dumped)
 
     def test_wait_heartbeat_emits_to_stderr_and_keeps_stdout_pure_json(self) -> None:
         barrier = self.root / "hb_release.go"
@@ -3895,14 +3902,11 @@ class TestAppServerBackendE2E(unittest.TestCase):
 
         thread_starts = [r for r in self._read_rpcs() if r["method"] == "thread/start"]
         self.assertEqual(len(thread_starts), 1)
-        self.assertIn(
-            "DELEGATION EXECUTION DISCIPLINE",
-            thread_starts[0]["params"].get("developerInstructions", ""),
-        )
-        self.assertIn(
-            "ad-hoc `/tmp`",
-            thread_starts[0]["params"].get("developerInstructions", ""),
-        )
+        dev_instr = thread_starts[0]["params"].get("developerInstructions", "")
+        self.assertIn("DELEGATION CONTRACT", dev_instr)
+        self.assertIn("Output quality first", dev_instr)
+        self.assertIn("yield_time_ms", dev_instr)
+        self.assertNotIn("Run ONLY", dev_instr)
 
         turn_starts = [r for r in self._read_rpcs() if r["method"] == "turn/start"]
         self.assertEqual(len(turn_starts), 1)
@@ -4066,7 +4070,7 @@ class TestAppServerBackendE2E(unittest.TestCase):
         self.assertTrue(all(r["params"]["threadId"] == orig_tid for r in resumes))
         self.assertTrue(
             all(
-                "DELEGATION EXECUTION DISCIPLINE"
+                "DELEGATION CONTRACT"
                 in r["params"].get("developerInstructions", "")
                 for r in resumes
             )

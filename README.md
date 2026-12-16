@@ -35,7 +35,7 @@
   - **Fast mode OFF by default**: Explicitly passes `service_tier="default"` so a global `service_tier = "priority"` in `~/.codex/config.toml` never silently burns Fast quota; opt in explicitly via `--fast`.
   - Default mode: `--mode yolo` (non-interactive without approval deadlocks; the only mode that auto-approves escalated requests on `app-server`), with optional `--mode workspace` (declines escalated permission/command/file approvals under `app-server`).
 - **Single-writer & Worktree safety / 单写者锁与 Worktree 隔离**: Per-repo flock (fenced by per-round `runId`) prevents concurrent edits to the same checkout; `--worktree` runs Codex in an isolated Git worktree on both backends (Codex CLI worktree on `exec`, managed detached Git worktree under `<delegations_dir>/worktrees/<jobId>` on `app-server`, preserved on `done` for parent inspection and removed **non-forcefully** on `cleanup` so dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests).
-- **Chain-of-Command 4-status contract & strict finalization / 指挥链契约与严格终态发布**: Enforces `src/result.schema.json` (`done` / `need_parent_input` / `blocked` / `failed`), injects execution-discipline rules via `developerInstructions` on `app-server` (and footers on `exec`: batched reads, no unrequested `/tmp` test harnesses, no short `poll()` loops), reports `phase: "finalizing"` while draining/closing, and **never** publishes local execution result terminal states (`done` / `need_parent_input` / `blocked` / `failed`) before process exit.
+- **Chain-of-Command 4-status contract & strict finalization / 指挥链契约与严格终态发布**: Enforces `src/result.schema.json` (`done` / `need_parent_input` / `blocked` / `failed`), injects a quality-first worker contract via `developerInstructions` on `app-server` (and footers on `exec`: thorough context reading and edge-case verification, lossless `yield_time_ms` instead of tight `poll()` loops), reports `phase: "finalizing"` while draining/closing, and **never** publishes local execution result terminal states (`done` / `need_parent_input` / `blocked` / `failed`) before process exit.
 - **Race-safe `cancel` & `human_takeover` / 原子取消与人类接管**: External stop commands (`cancel` / `takeover`) write the protected state (`cancelled` / `human_takeover`) immediately under lock to fence against races, then stop the worker and verify `childStopped` before releasing the repo lock or launching `takeover --exec` (if stop is unconfirmed, the repo lock is kept and verification is required on retry), preventing parent retry loops from overwriting or resuming a human-owned session.
 - **Credential scrubbing / 凭证隔离**: Automatically reads `ANTIGRAVITY_CONVERSATION_ID` / `ANTIGRAVITY_ROOT_CONVERSATION_ID` for lineage, then strips `ANTIGRAVITY_CSRF_TOKEN` and related Antigravity control env vars from child Codex processes.
 
@@ -83,7 +83,7 @@ agy2codex models --json
 ### 2. Delegate a scoped task & wait / 发起委托任务并等待结果
 
 ```bash
-# Default: gpt-6.3-astra + config.toml reasoning effort + Fast mode OFF + exec backend
+# Default: gpt-6.3-astra + config.toml reasoning effort (quality-first high) + Fast mode OFF + app-server backend
 agy2codex start \
   --repo /path/to/repo \
   --spec /path/to/spec.md \
@@ -100,11 +100,12 @@ agy2codex wait <jobId> --timeout 1800 --heartbeat 60
 ### 3. Override model, reasoning effort, Fast mode, worktree, or `app-server` backend / 指定模型、推理深度、Worktree 或 `app-server` 后端
 
 ```bash
-# Well-scoped task with deterministic tests -> try --effort medium; keep high for complex/final sign-off tasks
+# Quality-first default: keep high effort for all coding, UI/motion, bug fixes, and resume follow-ups
+# Reserve --effort medium for pure read-only consultations or doc/copy tweaks
 agy2codex start \
   --repo /path/to/repo \
   --spec /path/to/spec.md \
-  --model astra --effort medium
+  --model astra --effort high
 
 # Opt-in Fast mode (only when explicitly requested)
 agy2codex start \
@@ -201,7 +202,7 @@ agy2codex cleanup --max-age-hours 24
 | **Delegations Store** | `~/.gemini/antigravity-cli/delegations/` | — | `AGY2CODEX_DIR` (`DELEGATE_CODEX_DIR`) |
 | **Unknown Model Guard** | Strict when `models_cache.json` exists | — | `AGY2CODEX_ALLOW_UNKNOWN_MODEL=1` (`DELEGATE_CODEX_ALLOW_UNKNOWN_MODEL=1`) |
 
-- **Effort & Fast guidance / 推理深度与 Fast 建议**: Try `--effort medium` on well-scoped tasks with deterministic verification; keep `high` for complex concurrency, state machines, cross-module refactors, and final sign-off. Even if you enable `service_tier = "priority"` in `~/.codex/config.toml` for interactive use, automated delegations default to `service_tier="default"` unless you explicitly opt in with `--fast` (or `--service-tier config` / env override). Settings chosen on `start` are persisted and carried forward automatically on `resume`.
+- **Quality-first effort & Fast guidance / 质量优先的推理深度与 Fast 建议**: Keep `high` effort as the baseline for all code implementation, UI/motion engineering, performance work, bug fixes, and `resume` follow-up rounds (never downgrade `high` to `medium` on follow-up fixes); reserve `--effort medium` strictly for pure read-only Q&A or doc/copy edits. Even if you enable `service_tier = "priority"` in `~/.codex/config.toml` for interactive use, automated delegations default to `service_tier="default"` unless you explicitly opt in with `--fast` (or `--service-tier config` / env override). Settings chosen on `start` are persisted and carried forward automatically on `resume`.
 
 ---
 
@@ -212,7 +213,7 @@ Human User <──> Parent AGY (Architect & Verifier) <──> agy2codex <──
 ```
 
 1. **Parent writes a structured Spec**: Goal, UI/design tokens (if applicable), Allowed Files, Forbidden Actions, Deterministic Verification Commands. (For read-only reviews, request only net-new findings with `file:line` evidence, severity, and unverified items.)
-2. **Codex returns strict JSON** (`src/result.schema.json`) with one of four statuses: `done`, `need_parent_input`, `blocked`, or `failed`. Prompt footers automatically remind Codex to batch independent reads/searches, cap noisy output, and avoid tight `poll()` loops.
+2. **Codex returns strict JSON** (`src/result.schema.json`) with one of four statuses: `done`, `need_parent_input`, `blocked`, or `failed`. Quality-first `developerInstructions` (on `app-server`) and prompt footers prioritize thorough reading and edge-case verification while keeping lossless tool latency (`yield_time_ms` instead of tight `poll()` loops).
 3. **Autonomous triage**: On `need_parent_input`, parent AGY resolves technical questions directly via `agy2codex resume` (or injects mid-flight guidance via `agy2codex steer` on `app-server`) and escalates to the user only for genuine product/UX trade-offs, irreversible out-of-spec actions, or when `round >= 3` without convergence.
 4. **Hard-stop on `human_takeover`**: If the user runs `agy2codex takeover <jobId>`, parent AGY immediately halts all edits and retries on that repository.
 5. **Mandatory verification**: Parent AGY audits `git diff <baseCommit>` in `manifest.workDir` and independently runs verification commands before reporting completion.

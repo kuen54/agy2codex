@@ -96,15 +96,16 @@ EXIT_CODE_BY_STATE = {
 }
 
 PROTOCOL_EXECUTION_DISCIPLINE = (
-    "- Batch independent file reads and searches into fewer parallel calls, and cap verbose command output (expand only on demand).\n"
-    "- Run ONLY the deterministic verification commands requested in the spec (plus quick syntax/git checks). Unless explicitly requested by the spec, do NOT write ad-hoc `/tmp` compile/render harness scripts or spend turns debugging custom one-off test harnesses.\n"
-    "- For builds and test suites, set an adequate `yield_time_ms` (e.g., 60000-120000) to wait for completion in one call instead of repeated short `poll()`/`write_stdin` loops; only do genuinely independent work if waiting asynchronously, and always verify exit codes."
+    "- Output quality comes first: read the relevant source files and surrounding context thoroughly before editing (you may batch independent reads in parallel, but never skip or truncate context to save calls).\n"
+    "- Run all verification commands requested in the spec and proactively verify edge cases or add focused regression tests for behavior you touch. Avoid spinning on broken throwaway `/tmp` scripts unrelated to the repo's real build/test suite.\n"
+    "- For builds and test suites, set an adequate `yield_time_ms` (e.g., 60000-120000) to wait for completion in one call instead of repeated short `poll()`/`write_stdin` loops, and always verify exit codes."
 )
 
 PROTOCOL_DEVELOPER_INSTRUCTIONS = (
-    "DELEGATION EXECUTION DISCIPLINE (agy2codex):\n"
+    "DELEGATION CONTRACT (agy2codex):\n"
     "- You are a scoped coding/review worker delegated by a parent orchestrator agent (`agy`). Never address the human end user directly; use `status: \"need_parent_input\"` if blocked on a decision.\n"
-    f"{PROTOCOL_EXECUTION_DISCIPLINE}"
+    "- Output quality first: prioritize correctness, complete context reading, and thorough edge-case verification over rushing.\n"
+    "- Keep tool latency lossless: use an adequate `yield_time_ms` (e.g., 60000-120000) for builds/tests instead of tight short `poll()` loops, and avoid spinning on broken throwaway `/tmp` scripts."
 )
 
 PROTOCOL_FOOTER_START = f"""
