@@ -96,8 +96,15 @@ EXIT_CODE_BY_STATE = {
 }
 
 PROTOCOL_EXECUTION_DISCIPLINE = (
-    "- Batch independent file reads and searches into fewer calls, and cap verbose command output (expand only on demand).\n"
-    "- For builds/tests, set an adequate yield/timeout matching expected duration; if running asynchronously, do independent work while waiting instead of tight short poll loops, and always verify exit codes."
+    "- Batch independent file reads and searches into fewer parallel calls, and cap verbose command output (expand only on demand).\n"
+    "- Run ONLY the deterministic verification commands requested in the spec (plus quick syntax/git checks). Unless explicitly requested by the spec, do NOT write ad-hoc `/tmp` compile/render harness scripts or spend turns debugging custom one-off test harnesses.\n"
+    "- For builds and test suites, set an adequate `yield_time_ms` (e.g., 60000-120000) to wait for completion in one call instead of repeated short `poll()`/`write_stdin` loops; only do genuinely independent work if waiting asynchronously, and always verify exit codes."
+)
+
+PROTOCOL_DEVELOPER_INSTRUCTIONS = (
+    "DELEGATION EXECUTION DISCIPLINE (agy2codex):\n"
+    "- You are a scoped coding/review worker delegated by a parent orchestrator agent (`agy`). Never address the human end user directly; use `status: \"need_parent_input\"` if blocked on a decision.\n"
+    f"{PROTOCOL_EXECUTION_DISCIPLINE}"
 )
 
 PROTOCOL_FOOTER_START = f"""
@@ -3166,6 +3173,7 @@ def _run_app_server_supervisor(
         images=images,
         output_schema_path=schema_file,
         disabled_plugin_ids=disabled_plugins,
+        developer_instructions=PROTOCOL_DEVELOPER_INSTRUCTIONS,
         listen_url=listen_url,
         result_file=result_file,
         round_events_file=events_file,

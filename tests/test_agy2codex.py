@@ -906,11 +906,16 @@ class TestRepoLockAndJsonlParsing(unittest.TestCase):
             self.assertFalse(ok, f"Expected rejection for verification={bv!r}")
 
     def test_protocol_footers_include_execution_discipline(self) -> None:
-        for footer in (dc.PROTOCOL_FOOTER_START, dc.PROTOCOL_FOOTER_RESUME):
-            self.assertIn("Batch independent file reads", footer)
-            self.assertIn("cap verbose command output", footer)
-            self.assertIn("yield/timeout", footer)
-            self.assertIn("verify exit codes", footer)
+        for text in (
+            dc.PROTOCOL_FOOTER_START,
+            dc.PROTOCOL_FOOTER_RESUME,
+            dc.PROTOCOL_DEVELOPER_INSTRUCTIONS,
+        ):
+            self.assertIn("Batch independent file reads", text)
+            self.assertIn("cap verbose command output", text)
+            self.assertIn("ad-hoc `/tmp`", text)
+            self.assertIn("yield_time_ms", text)
+            self.assertIn("verify exit codes", text)
 
 
 class TestMockCodexLifecycle(unittest.TestCase):
@@ -3888,6 +3893,17 @@ class TestAppServerBackendE2E(unittest.TestCase):
         self.assertEqual(waited["result"]["status"], "done")
         self.assertIn("README.md", waited["gitDiffStat"])
 
+        thread_starts = [r for r in self._read_rpcs() if r["method"] == "thread/start"]
+        self.assertEqual(len(thread_starts), 1)
+        self.assertIn(
+            "DELEGATION EXECUTION DISCIPLINE",
+            thread_starts[0]["params"].get("developerInstructions", ""),
+        )
+        self.assertIn(
+            "ad-hoc `/tmp`",
+            thread_starts[0]["params"].get("developerInstructions", ""),
+        )
+
         turn_starts = [r for r in self._read_rpcs() if r["method"] == "turn/start"]
         self.assertEqual(len(turn_starts), 1)
         self.assertEqual(turn_starts[0]["params"]["disabledPluginIds"], ["plugin.alpha", "plugin.beta"])
@@ -4048,6 +4064,13 @@ class TestAppServerBackendE2E(unittest.TestCase):
         resumes = [r for r in rpcs if r["method"] == "thread/resume"]
         self.assertEqual(len(resumes), 2)
         self.assertTrue(all(r["params"]["threadId"] == orig_tid for r in resumes))
+        self.assertTrue(
+            all(
+                "DELEGATION EXECUTION DISCIPLINE"
+                in r["params"].get("developerInstructions", "")
+                for r in resumes
+            )
+        )
 
         turn_starts = [r for r in rpcs if r["method"] == "turn/start"]
         self.assertEqual(len(turn_starts), 3)
