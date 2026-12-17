@@ -52,6 +52,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Un
 DEFAULT_CLIENT_NAME = "agy2codex"
 DEFAULT_CLIENT_VERSION = "2.0.0"
 
+# Bounded backoff (~4.2s total) for transient thread-writer lock conflicts on thread/resume.
+DEFAULT_RESUME_CONFLICT_RETRY_DELAYS: Tuple[float, ...] = (0.2, 0.4, 0.8, 1.2, 1.6)
+
 # macOS sockaddr_un.sun_path is 104 bytes including NUL; keep safe headroom.
 MAX_UNIX_SOCK_PATH_BYTES = 96
 
@@ -129,6 +132,17 @@ class AppServerTurnStartAbortedError(AppServerError):
 
 class WorktreeError(RuntimeError):
     """Error creating or removing a managed Git worktree."""
+
+
+def _is_thread_writer_conflict_error(exc: BaseException) -> bool:
+    """Return True if exc is a Codex thread-store active-writer lock conflict RPC error."""
+    if not isinstance(exc, AppServerRpcError):
+        return False
+    msg_low = str(exc.message or "").lower()
+    return (
+        "already has an active writer" in msg_low
+        or "thread-store conflict" in msg_low
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3863,6 +3877,7 @@ class AppServerRoundConfig:
     turn_timeout: Optional[float] = None
     poll_interval: float = 0.1
     close_grace_timeout: float = 5.0
+    resume_conflict_retry_delays: Tuple[float, ...] = DEFAULT_RESUME_CONFLICT_RETRY_DELAYS
     client_name: str = DEFAULT_CLIENT_NAME
     client_version: str = DEFAULT_CLIENT_VERSION
 
@@ -4442,18 +4457,70 @@ def run_app_server_round(
             timings["initializedAt"] = now_iso()
 
             # 2. Thread start or resume
+            resume_aborted = False
+            tid = ""
+            thread_resp: Dict[str, Any] = {}
             if config.thread_id:
-                tid, thread_resp = client.thread_resume(
-                    config.thread_id,
-                    cwd=config.cwd,
-                    model=config.model,
-                    approval_policy=approval_policy,
-                    sandbox=sandbox,
-                    service_tier=config.service_tier,
-                    config=config.config_overrides,
-                    developer_instructions=config.developer_instructions,
-                    timeout=config.rpc_timeout,
+                retry_delays = tuple(
+                    max(0.0, float(d))
+                    for d in (config.resume_conflict_retry_delays or ())
                 )
+                max_attempts = 1 + len(retry_delays)
+                for attempt in range(max_attempts):
+                    if is_externally_stopped is not None and is_externally_stopped():
+                        resume_aborted = True
+                        break
+                    try:
+                        tid, thread_resp = client.thread_resume(
+                            config.thread_id,
+                            cwd=config.cwd,
+                            model=config.model,
+                            approval_policy=approval_policy,
+                            sandbox=sandbox,
+                            service_tier=config.service_tier,
+                            config=config.config_overrides,
+                            developer_instructions=config.developer_instructions,
+                            timeout=config.rpc_timeout,
+                        )
+                        break
+                    except AppServerRpcError as exc:
+                        if not _is_thread_writer_conflict_error(exc):
+                            raise
+                        if attempt < len(retry_delays):
+                            delay_s = retry_delays[attempt]
+                            normalizer.write_stream_event(
+                                {
+                                    "type": "thread.resume_retry",
+                                    "threadId": config.thread_id,
+                                    "attempt": attempt + 1,
+                                    "maxAttempts": max_attempts,
+                                    "delaySec": delay_s,
+                                    "error": exc.message,
+                                }
+                            )
+                            sleep_deadline = time.monotonic() + delay_s
+                            while time.monotonic() < sleep_deadline:
+                                if (
+                                    is_externally_stopped is not None
+                                    and is_externally_stopped()
+                                ):
+                                    resume_aborted = True
+                                    break
+                                rem = sleep_deadline - time.monotonic()
+                                if rem > 0.0:
+                                    time.sleep(min(0.05, rem))
+                            if resume_aborted:
+                                break
+                            continue
+                        raise AppServerRpcError(
+                            exc.code,
+                            (
+                                f"{exc.message} (still locked after {max_attempts} attempts; "
+                                "another Codex process—such as Codex Desktop App or another CLI session—"
+                                "currently holds the thread writer lock; close that thread view or start a new job)"
+                            ),
+                            data=exc.data,
+                        ) from exc
             else:
                 tid, thread_resp = client.thread_start(
                     cwd=config.cwd,
@@ -4467,44 +4534,50 @@ def run_app_server_round(
                     timeout=config.rpc_timeout,
                 )
 
-            thread_obj = thread_resp.get("thread") if isinstance(thread_resp, dict) else None
-            if config.thread_id:
-                extracted_pre_ids = _extract_valid_turn_ids(thread_obj)
-                if extracted_pre_ids is None and is_unix:
-                    try:
-                        read_resp = client.thread_read(
-                            tid,
-                            include_turns=True,
-                            timeout=min(5.0, float(config.rpc_timeout)),
-                        )
-                        read_thread = (
-                            read_resp.get("thread")
-                            if isinstance(read_resp, dict)
-                            else None
-                        )
-                        if isinstance(read_thread, dict) and read_thread.get("id") == tid:
-                            extracted_pre_ids = _extract_valid_turn_ids(read_thread)
-                    except (AppServerError, OSError, ValueError):
-                        extracted_pre_ids = None
-                pre_submit_turn_ids = extracted_pre_ids
+            if resume_aborted:
+                turn_status = "stopped"
+                turn_confirmed_terminal = True
             else:
-                extracted_pre_ids = _extract_valid_turn_ids(thread_obj)
-                pre_submit_turn_ids = (
-                    extracted_pre_ids if extracted_pre_ids is not None else []
-                )
+                thread_obj = thread_resp.get("thread") if isinstance(thread_resp, dict) else None
+                if config.thread_id:
+                    extracted_pre_ids = _extract_valid_turn_ids(thread_obj)
+                    if extracted_pre_ids is None and is_unix:
+                        try:
+                            read_resp = client.thread_read(
+                                tid,
+                                include_turns=True,
+                                timeout=min(5.0, float(config.rpc_timeout)),
+                            )
+                            read_thread = (
+                                read_resp.get("thread")
+                                if isinstance(read_resp, dict)
+                                else None
+                            )
+                            if isinstance(read_thread, dict) and read_thread.get("id") == tid:
+                                extracted_pre_ids = _extract_valid_turn_ids(read_thread)
+                        except (AppServerError, OSError, ValueError):
+                            extracted_pre_ids = None
+                    pre_submit_turn_ids = extracted_pre_ids
+                else:
+                    extracted_pre_ids = _extract_valid_turn_ids(thread_obj)
+                    pre_submit_turn_ids = (
+                        extracted_pre_ids if extracted_pre_ids is not None else []
+                    )
 
-            with state_lock:
-                active_thread_id = tid
-            timings["threadReadyAt"] = now_iso()
-            normalizer.record_thread_ready(tid)
+                with state_lock:
+                    active_thread_id = tid
+                timings["threadReadyAt"] = now_iso()
+                normalizer.record_thread_ready(tid)
 
-            if on_thread_started is not None:
-                try:
-                    on_thread_started(tid, client.pid, control_sock_path)
-                except Exception:
-                    pass
+                if on_thread_started is not None:
+                    try:
+                        on_thread_started(tid, client.pid, control_sock_path)
+                    except Exception:
+                        pass
 
-            if is_externally_stopped is not None and is_externally_stopped():
+            if resume_aborted or (
+                is_externally_stopped is not None and is_externally_stopped()
+            ):
                 turn_status = "stopped"
                 turn_confirmed_terminal = True
             else:

@@ -4566,5 +4566,139 @@ class TestManagedGitWorktree(unittest.TestCase):
             asb.create_managed_worktree(non_git, self.delegations_dir, "cdx-wt-fail")
 
 
+class TestResumeWriterLockRetry(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.mock_bin = _write_executable(self.root / "mock-codex", MOCK_CODEX_SCRIPT)
+        self.job_dir = self.root / "job"
+        self.job_dir.mkdir()
+        self.schema = json.loads((SRC_DIR / "result.schema.json").read_text(encoding="utf-8"))
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_env(self, scenario: str = "happy_full") -> Dict[str, str]:
+        env = dict(os.environ)
+        env["MOCK_SCENARIO"] = scenario
+        env["MOCK_RECORD_FILE"] = str(self.root / "mock_record.jsonl")
+        return env
+
+    def _make_resume_cfg(
+        self,
+        job_id: str,
+        *,
+        delays: Tuple[float, ...] = (0.01, 0.01),
+    ) -> asb.AppServerRoundConfig:
+        jdir = self.root / job_id
+        jdir.mkdir(exist_ok=True)
+        return asb.AppServerRoundConfig(
+            codex_bin=str(self.mock_bin),
+            job_id=job_id,
+            job_dir=jdir,
+            round_num=2,
+            cwd=str(self.root),
+            prompt_text="Follow-up round",
+            mode="yolo",
+            thread_id="thr_mock_001",
+            model="gpt-6.3-astra",
+            effort="high",
+            service_tier="default",
+            output_schema=self.schema,
+            resume_conflict_retry_delays=delays,
+            env=self._make_env("happy_full"),
+        )
+
+    def test_transient_active_writer_conflict_recovers_after_retry(self) -> None:
+        cfg = self._make_resume_cfg("cdx-retry-ok", delays=(0.01, 0.01, 0.01))
+        orig_resume = asb.AppServerClient.thread_resume
+        calls = {"n": 0}
+
+        def _flaky_resume(client_self: Any, thread_id: str, *args: Any, **kwargs: Any):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise asb.AppServerRpcError(
+                    -32600, f"thread {thread_id} already has an active writer"
+                )
+            return orig_resume(client_self, thread_id, *args, **kwargs)
+
+        with mock.patch.object(asb.AppServerClient, "thread_resume", new=_flaky_resume):
+            res = asb.run_app_server_round(cfg)
+
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(res.turn_status, "completed")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.thread_id, "thr_mock_001")
+        stream_lines = [
+            json.loads(ln)
+            for ln in (cfg.job_dir / "stream.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        retry_events = [e for e in stream_lines if e.get("type") == "thread.resume_retry"]
+        self.assertEqual(len(retry_events), 2)
+        self.assertEqual([e["attempt"] for e in retry_events], [1, 2])
+
+    def test_persistent_active_writer_conflict_exhausts_retries_with_diagnostic(self) -> None:
+        cfg = self._make_resume_cfg("cdx-retry-fail", delays=(0.01, 0.01))
+        calls = {"n": 0}
+
+        def _always_locked(_client_self: Any, thread_id: str, *args: Any, **kwargs: Any):
+            calls["n"] += 1
+            raise asb.AppServerRpcError(
+                -32600, f"thread {thread_id} already has an active writer"
+            )
+
+        with mock.patch.object(asb.AppServerClient, "thread_resume", new=_always_locked):
+            res = asb.run_app_server_round(cfg)
+
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(res.turn_status, "failed")
+        self.assertFalse(res.ok)
+        self.assertIsNotNone(res.error_message)
+        assert res.error_message is not None
+        self.assertIn("already has an active writer", res.error_message)
+        self.assertIn("still locked after 3 attempts", res.error_message)
+        self.assertIn("Codex", res.error_message)
+
+    def test_active_writer_retry_aborts_immediately_on_external_stop(self) -> None:
+        cfg = self._make_resume_cfg("cdx-retry-stop", delays=(3.0, 3.0))
+        calls = {"n": 0}
+        stopped = {"flag": False}
+
+        def _locked_then_stop(_client_self: Any, thread_id: str, *args: Any, **kwargs: Any):
+            calls["n"] += 1
+            stopped["flag"] = True
+            raise asb.AppServerRpcError(
+                -32600, f"thread {thread_id} already has an active writer"
+            )
+
+        t0 = time.monotonic()
+        with mock.patch.object(asb.AppServerClient, "thread_resume", new=_locked_then_stop):
+            res = asb.run_app_server_round(
+                cfg, is_externally_stopped=lambda: stopped["flag"]
+            )
+        elapsed = time.monotonic() - t0
+
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(res.turn_status, "stopped")
+        self.assertIsNone(res.error_message)
+        self.assertLess(elapsed, 2.0)
+
+    def test_non_conflict_rpc_error_not_retried(self) -> None:
+        cfg = self._make_resume_cfg("cdx-retry-other", delays=(0.01, 0.01))
+        calls = {"n": 0}
+
+        def _other_rpc_err(_client_self: Any, thread_id: str, *args: Any, **kwargs: Any):
+            calls["n"] += 1
+            raise asb.AppServerRpcError(-32600, f"thread {thread_id} not found")
+
+        with mock.patch.object(asb.AppServerClient, "thread_resume", new=_other_rpc_err):
+            res = asb.run_app_server_round(cfg)
+
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(res.turn_status, "failed")
+        self.assertIn("not found", str(res.error_message))
+
+
 if __name__ == "__main__":
     unittest.main()

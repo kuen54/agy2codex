@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import io
 import json
 import os
 import shutil
@@ -21,7 +22,7 @@ import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -8932,6 +8933,326 @@ while True:
             lock_s.exists(),
             "stdio:// supervisor that lost repo lock MUST NOT delete the repo lock file!",
         )
+
+
+class TestRepeatedFileEditsTelemetry(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.delegations = self.root / "delegations"
+        self.delegations.mkdir()
+
+        # Primary Git repo
+        self.repo = self.root / "repo-main"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(self.repo), check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"],
+            cwd=str(self.repo),
+            check=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.name", "Test"],
+            cwd=str(self.repo),
+            check=True,
+        )
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "alpha.py").write_text("x = 1\n", encoding="utf-8")
+        (self.repo / "src" / "beta.py").write_text("y = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(self.repo), check=True)
+
+        # Linked Git worktree sharing the same git common dir
+        self.worktree = self.root / "repo-wt"
+        subprocess.run(
+            ["git", "worktree", "add", "-q", "--detach", str(self.worktree)],
+            cwd=str(self.repo),
+            check=True,
+        )
+
+        # Second unrelated Git repo
+        self.other_repo = self.root / "repo-other"
+        self.other_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(self.other_repo), check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"],
+            cwd=str(self.other_repo),
+            check=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.name", "Test"],
+            cwd=str(self.other_repo),
+            check=True,
+        )
+        (self.other_repo / "src").mkdir()
+        (self.other_repo / "src" / "alpha.py").write_text("z = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(self.other_repo), check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "init"],
+            cwd=str(self.other_repo),
+            check=True,
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write_job(
+        self,
+        job_id: str,
+        *,
+        parent_id: Optional[str],
+        root_id: Optional[str],
+        repo_root: Path,
+        work_dir: Optional[Path] = None,
+        changed_files: Optional[List[str]] = None,
+        legacy_result_files: Optional[List[str]] = None,
+        started_at: str,
+        ended_at: str,
+        state: str = "done",
+        include_common_dir: bool = True,
+    ) -> Dict[str, Any]:
+        wd = work_dir or repo_root
+        jdir = dc.job_dir_for(self.delegations, job_id)
+        jdir.mkdir(parents=True, exist_ok=True)
+        rpath = jdir / "round-1-result.json"
+        m: Dict[str, Any] = {
+            "schemaVersion": 1,
+            "harness": "agy2codex",
+            "backend": "app-server",
+            "jobId": job_id,
+            "parentConversationId": parent_id,
+            "rootConversationId": root_id,
+            "repoRoot": str(repo_root),
+            "workDir": str(wd),
+            "isWorktree": wd != repo_root,
+            "managedWorktree": False,
+            "state": state,
+            "round": 1,
+            "runId": "r1-test",
+            "committedResultRunId": "r1-test" if state in dc.VALID_RESULT_STATUSES else None,
+            "startedAt": started_at,
+            "endedAt": ended_at,
+            "lastEventAt": ended_at,
+            "jobDir": str(jdir),
+            "resultPath": str(rpath),
+        }
+        if include_common_dir:
+            m["repoCommonDir"] = dc.detect_git_common_dir(str(wd), str(repo_root))
+        if changed_files is not None:
+            m["changedFiles"] = changed_files
+        if legacy_result_files is not None:
+            res_payload = {
+                "status": state,
+                "summary": "ok",
+                "files_changed": legacy_result_files,
+                "verification": [],
+                "question_for_parent": None,
+                "options": [],
+                "blocker_reason": None,
+            }
+            dc.atomic_write_json(rpath, res_payload)
+            dc.atomic_write_json(jdir / "result.json", res_payload)
+        dc.atomic_write_json(dc.manifest_path_for(self.delegations, job_id), m)
+        return m
+
+    def test_spans_worktrees_skips_readonly_and_handles_interleaved_tracks(self) -> None:
+        m1 = self._write_job(
+            "cdx-20261217-010000-000001",
+            parent_id="worker-a",
+            root_id="root-session-1",
+            repo_root=self.repo,
+            changed_files=["./src/alpha.py"],
+            started_at="2026-12-17T01:00:00.000Z",
+            ended_at="2026-12-17T01:05:00.000Z",
+        )
+        # First modifying job -> no repeated edits yet
+        self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m1))
+
+        # Interleaved read-only review job (0 files) under Coordinator
+        m_rev = self._write_job(
+            "cdx-20261217-010600-000002",
+            parent_id="root-session-1",
+            root_id="root-session-1",
+            repo_root=self.repo,
+            changed_files=[],
+            started_at="2026-12-17T01:06:00.000Z",
+            ended_at="2026-12-17T01:10:00.000Z",
+        )
+        self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m_rev))
+
+        # Second modifying job from a different Swarm worker inside a linked Git worktree
+        # using an absolute path inside the worktree
+        m2 = self._write_job(
+            "cdx-20261217-011100-000003",
+            parent_id="worker-b",
+            root_id="root-session-1",
+            repo_root=self.worktree,
+            work_dir=self.worktree,
+            changed_files=[str(self.worktree / "src" / "alpha.py")],
+            started_at="2026-12-17T01:11:00.000Z",
+            ended_at="2026-12-17T01:15:00.000Z",
+        )
+        rep2 = dc.compute_repeated_file_edits(self.delegations, m2)
+        self.assertIsNotNone(rep2)
+        assert rep2 is not None
+        self.assertEqual(rep2["threshold"], 2)
+        self.assertEqual(rep2["scope"], "root_session_repo")
+        self.assertEqual(len(rep2["files"]), 1)
+        self.assertEqual(rep2["files"][0]["path"], "src/alpha.py")
+        self.assertEqual(rep2["files"][0]["consecutiveJobs"], 2)
+        self.assertEqual(rep2["files"][0]["recentJobs"], 2)
+        self.assertEqual(
+            rep2["files"][0]["jobIds"],
+            ["cdx-20261217-010000-000001", "cdx-20261217-011100-000003"],
+        )
+
+        # Interleaved parallel track modifying an unrelated file src/beta.py
+        m3 = self._write_job(
+            "cdx-20261217-011600-000004",
+            parent_id="worker-c",
+            root_id="root-session-1",
+            repo_root=self.repo,
+            changed_files=["src/beta.py"],
+            started_at="2026-12-17T01:16:00.000Z",
+            ended_at="2026-12-17T01:18:00.000Z",
+        )
+        self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m3))
+
+        # Another edit to src/alpha.py after the interleaved parallel track
+        m4 = self._write_job(
+            "cdx-20261217-011900-000005",
+            parent_id="worker-b",
+            root_id="root-session-1",
+            repo_root=self.worktree,
+            work_dir=self.worktree,
+            changed_files=["src/alpha.py"],
+            started_at="2026-12-17T01:19:00.000Z",
+            ended_at="2026-12-17T01:22:00.000Z",
+        )
+        rep4 = dc.compute_repeated_file_edits(self.delegations, m4)
+        self.assertIsNotNone(rep4)
+        assert rep4 is not None
+        self.assertEqual(rep4["files"][0]["path"], "src/alpha.py")
+        self.assertEqual(rep4["files"][0]["recentJobs"], 3)
+        self.assertEqual(rep4["files"][0]["consecutiveJobs"], 1)
+        self.assertEqual(
+            rep4["files"][0]["jobIds"],
+            [
+                "cdx-20261217-010000-000001",
+                "cdx-20261217-011100-000003",
+                "cdx-20261217-011900-000005",
+            ],
+        )
+
+    def test_legacy_result_fallback_isolation_and_env_threshold(self) -> None:
+        # Legacy manifest without changedFiles or repoCommonDir (falls back to result.json + git common dir)
+        self._write_job(
+            "cdx-20261217-020000-000001",
+            parent_id="sess-a",
+            root_id="sess-a",
+            repo_root=self.repo,
+            changed_files=None,
+            legacy_result_files=["src/alpha.py"],
+            started_at="2026-12-17T02:00:00.000Z",
+            ended_at="2026-12-17T02:01:00.000Z",
+            include_common_dir=False,
+        )
+        # Unrelated session & unrelated repo should never bleed in
+        self._write_job(
+            "cdx-20261217-020200-000002",
+            parent_id="sess-other",
+            root_id="sess-other",
+            repo_root=self.repo,
+            changed_files=["src/alpha.py"],
+            started_at="2026-12-17T02:02:00.000Z",
+            ended_at="2026-12-17T02:03:00.000Z",
+        )
+        self._write_job(
+            "cdx-20261217-020400-000003",
+            parent_id="sess-a",
+            root_id="sess-a",
+            repo_root=self.other_repo,
+            changed_files=["src/alpha.py"],
+            started_at="2026-12-17T02:04:00.000Z",
+            ended_at="2026-12-17T02:05:00.000Z",
+        )
+        # Standalone job with no parent/root conversation ID -> always None
+        m_standalone = self._write_job(
+            "cdx-20261217-020530-000004",
+            parent_id=None,
+            root_id=None,
+            repo_root=self.repo,
+            changed_files=["src/alpha.py"],
+            started_at="2026-12-17T02:05:30.000Z",
+            ended_at="2026-12-17T02:05:45.000Z",
+        )
+        self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m_standalone))
+
+        m2 = self._write_job(
+            "cdx-20261217-020600-000005",
+            parent_id="sess-a",
+            root_id="sess-a",
+            repo_root=self.worktree,
+            work_dir=self.worktree,
+            changed_files=["src/alpha.py"],
+            started_at="2026-12-17T02:06:00.000Z",
+            ended_at="2026-12-17T02:07:00.000Z",
+        )
+        rep = dc.compute_repeated_file_edits(self.delegations, m2)
+        self.assertIsNotNone(rep)
+        assert rep is not None
+        self.assertEqual(
+            rep["files"][0]["jobIds"],
+            ["cdx-20261217-020000-000001", "cdx-20261217-020600-000005"],
+        )
+
+        # Threshold env override: 3 suppresses count=2; 0 disables completely
+        with mock.patch.dict(os.environ, {"AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD": "3"}):
+            self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m2))
+        with mock.patch.dict(os.environ, {"AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD": "0"}):
+            self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m2))
+
+    def test_cmd_wait_and_cmd_status_surface_repeated_file_edits(self) -> None:
+        self._write_job(
+            "cdx-20261217-030000-000001",
+            parent_id="sess-cli",
+            root_id="sess-cli",
+            repo_root=self.repo,
+            changed_files=["src/alpha.py"],
+            legacy_result_files=["src/alpha.py"],
+            started_at="2026-12-17T03:00:00.000Z",
+            ended_at="2026-12-17T03:01:00.000Z",
+        )
+        self._write_job(
+            "cdx-20261217-030200-000002",
+            parent_id="sess-cli",
+            root_id="sess-cli",
+            repo_root=self.worktree,
+            work_dir=self.worktree,
+            changed_files=["src/alpha.py"],
+            legacy_result_files=["src/alpha.py"],
+            started_at="2026-12-17T03:02:00.000Z",
+            ended_at="2026-12-17T03:03:00.000Z",
+        )
+
+        with mock.patch.dict(os.environ, {"AGY2CODEX_DIR": str(self.delegations)}):
+            buf_status = io.StringIO()
+            with contextlib.redirect_stdout(buf_status):
+                rc_st = dc.main(["status", "cdx-20261217-030200-000002"])
+            self.assertEqual(rc_st, 0)
+            st_out = json.loads(buf_status.getvalue())
+            self.assertIsNotNone(st_out.get("repeatedFileEdits"))
+            self.assertEqual(st_out["repeatedFileEdits"]["files"][0]["path"], "src/alpha.py")
+            self.assertEqual(st_out["repeatedFileEdits"]["files"][0]["consecutiveJobs"], 2)
+
+            buf_wait = io.StringIO()
+            with contextlib.redirect_stdout(buf_wait):
+                rc_w = dc.main(["wait", "cdx-20261217-030200-000002", "--timeout", "5"])
+            self.assertEqual(rc_w, 0)
+            w_out = json.loads(buf_wait.getvalue())
+            self.assertIsNotNone(w_out.get("repeatedFileEdits"))
+            self.assertEqual(w_out["repeatedFileEdits"]["files"][0]["path"], "src/alpha.py")
+            self.assertEqual(w_out["repeatedFileEdits"]["files"][0]["consecutiveJobs"], 2)
 
 
 if __name__ == "__main__":
