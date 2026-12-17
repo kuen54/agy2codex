@@ -1,6 +1,6 @@
 ---
 name: codex-worker
-description: Delegate implementation, UI engineering, refactoring, or coding subtasks to OpenAI Codex CLI via `agy2codex` (legacy alias: `delegate-codex`), manage multi-round Chain-of-Command handoffs, live-watch or steer `app-server` turns, inspect status, and verify results. Use when the user asks to delegate coding/UI/implementation work to Codex, asks Codex to build or fix something, or names a Codex model or reasoning effort (e.g. "让 codex 做", "交给 codex", "用 codex astra high", "codex sol", "delegate to codex", "agy2codex").
+description: Delegate implementation, UI engineering, refactoring, or coding subtasks to OpenAI Codex CLI via `agy2codex` (legacy alias: `delegate-codex`), plan/structure parallel multi-phase implementation DAGs for Codex/Swarm execution, manage multi-round Chain-of-Command handoffs, live-watch or steer `app-server` turns, inspect status, and verify results. Use when the user asks to delegate coding/UI/implementation work to Codex, asks to write a dev plan following `agy2codex`/`codex-worker` rules, asks Codex to build or fix something, or names a Codex model or reasoning effort (e.g. "让 codex 做", "交给 codex", "用 codex astra high", "codex sol", "按 agy2codex skill 写 plan", "delegate to codex", "agy2codex").
 ---
 
 # codex-worker
@@ -58,6 +58,30 @@ Orchestrate OpenAI Codex CLI as a delegated coding worker from Antigravity (`agy
    - Pass `--worktree` to run Codex in an isolated Git worktree concurrently with other work in the same repository (bypasses the repo single-writer lock on both backends):
      - On `exec`: uses Codex CLI's `--worktree` checkout (discovered into `manifest.workDir`).
      - On `app-server`: `agy2codex` creates a managed detached Git worktree under `<delegations_dir>/worktrees/<jobId>` (`isWorktree: true`, `managedWorktree: true`), leaves it intact on `done` so you can inspect/verify/merge `manifest.workDir`, and removes it **non-forcefully** on `agy2codex cleanup` (dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests so edits and commits are never lost).
+
+## Parallel Planning & Swarm Concurrency Blueprint (Writing Plans for Codex)
+
+Whenever you write an implementation plan (e.g., `PLAN-*.md` / dev spec) or orchestrate a `/swarm` that will delegate coding to Codex via `agy2codex`, structure the plan for **high real concurrency (2.5×–3.5× active lanes) without sacrificing `high`-effort quality**:
+
+1. **Thin-Contract + Wide Fan-Out DAG (no serial Phase waterfalls)**:
+   - Do **NOT** chain independent modules into a serial `Phase 1 → Phase 2 → Phase 3 → Phase 4` waterfall (which collapses average concurrency to ~1.0–1.2× due to sync barriers).
+   - Extract shared types, protocols, and interface contracts into a **thin Phase 0** (<5 min, contracts only — no heavy implementation).
+   - Fan out the heavy implementation into **2–4 parallel Tracks with strictly disjoint `Allowed Files`** (e.g., `Track A: Core/Engine`, `Track B: Sync/Persistence`, `Track C: UI/Motion`, `Track D: Tests/Tooling`), followed by a **thin final Integration Phase** (wiring + integrated E2E verification).
+   - Every plan MUST include an explicit **Parallel Execution DAG** listing: each Track's exact `Allowed Files` (verified disjoint), its upstream dependency (usually only Phase 0), and whether it runs in a dedicated Swarm worker / `--worktree`.
+
+2. **Balanced Track Sizing & Long-Tail Elimination**:
+   - Keep concurrent Tracks roughly balanced in scope — avoid pairing a 5-minute Track with a 30-minute monolith (the tail forces the rest of the pipeline to sit at 1× concurrency). Split any >15-minute monolith across disjoint file groups during planning.
+   - **Internal Codex `spawn_agent` (tail-shaver only)**: When a genuinely indivisible large single module cannot be split into outer worktrees AND outer Swarm concurrency is low (≤1–2 active Codex jobs, avoiding account-level rate-limit amplification), you may explicitly authorize Codex inside that spec to use its built-in `multi_agent_v2` `spawn_agent` tool with strict guardrails: **max 2–3 subagents, strictly disjoint files per subagent, no concurrent build/test lock contention, and final build/test verification unified by the `/root` agent**.
+
+3. **Sharded Parallel Reviews & Parallel Fix Rounds**:
+   - Do **NOT** send an entire large Phase to a single monolithic `xhigh` reviewer (which creates 30–40 min serial bottlenecks). Shard independent reviews into **2–3 concurrent module/concern reviewers** (e.g., `Core/State`, `Sync/DB`, `UI/Interaction`), each reporting ONLY net-new findings with `file:line` evidence.
+   - When review findings (P0/P1) span disjoint modules, dispatch **parallel fix jobs** to the owning Tracks/worktrees rather than funneling all fixes serially through one worker.
+
+4. **Prefer 1 Swarm Worker per Parallel Track**:
+   - Under `/swarm`, assign **one dedicated Swarm worker per parallel Track** (each running its own `agy2codex` job in its Swarm workspace or `--worktree`) so parallel progress is cleanly isolated and clearly visible in the Swarm UI, rather than hiding 3–4 concurrent `agy2codex` calls inside a single overloaded worker.
+
+5. **Output Quality First Is Non-Negotiable**:
+   - Speed comes from **parallelism (`--worktree` / Swarm fan-out / sharded reviews) and lossless tooling (`app-server`, `yield_time_ms`)** — **NEVER** from downgrading coding/fix/resume tasks to `--effort medium`. Every coding, UI/motion, performance, review, and follow-up fix Track defaults to `high` effort and propagates explicit user/coordinator effort directives verbatim across all Swarm workers.
 
 ## Workflow & Lossless Speed Discipline
 
@@ -126,7 +150,7 @@ agy2codex start \
   [--backend exec|app-server] \
   [--app-server-url stdio://|unix:///path/to/socket] \
   [--disable-plugin <pluginId>] \
-  [--model astra --effort medium|high] \
+  [--model astra --effort high] \
   [--fast | --no-fast | --service-tier fast|priority|flex|standard|config] \
   [--mode yolo|workspace] \
   [--worktree] \
