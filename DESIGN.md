@@ -85,7 +85,7 @@ Override the store location with `AGY2CODEX_DIR` (legacy fallback: `DELEGATE_COD
   - `unix:///path/to/socket` (`--app-server-url`, `app-server`-only): connects to an existing shared `codex app-server` daemon and records the custom URL in `manifest.appServerUrl`.
 - **Lifecycle**:
   1. `initialize` (`clientInfo: {name: "agy2codex", version: "2.0.0"}`, `capabilities: {experimentalApi: true}`) + `initialized` notification.
-  2. `thread/start` (round 1, `ephemeral: false`) or `thread/resume` (round 2+, reusing `childThreadId`), forwarding `developerInstructions` (`PROTOCOL_DEVELOPER_INSTRUCTIONS`) to anchor role boundaries, output quality first (thorough reading & edge-case verification over rushing), and lossless tool latency (`yield_time_ms` `60000`–`120000`, avoiding broken `/tmp` spin loops) at developer priority.
+  2. `thread/start` (round 1, `ephemeral: false`) or `thread/resume` (round 2+, reusing `childThreadId`), forwarding `developerInstructions` (`PROTOCOL_DEVELOPER_INSTRUCTIONS`) to anchor role boundaries, output quality first (thorough reading & edge-case verification over rushing), and lossless tool latency (`yield_time_ms` `60000`–`120000`, avoiding broken `/tmp` spin loops) at developer priority. On `thread/resume`, transient thread-store active-writer conflicts (`-32600: ... already has an active writer`) are retried with short bounded backoff (~4.2s total, aborting immediately on external stop) and report an actionable diagnostic if another Codex process still holds the writer lock.
   3. `turn/start` passing `input` (text + `localImage` items), `cwd`, `model`, `effort`, `serviceTier`, `approvalPolicy`, `sandboxPolicy`, `outputSchema` (`src/result.schema.json`), and optional `disabledPluginIds` (from repeatable `--disable-plugin <pluginId>`, or explicit `[]` via `--clear-disabled-plugins`; both `app-server`-only, blank/whitespace IDs rejected). Forwarding `disabledPluginIds` persists the disabled-plugin preference on the thread, **but per Codex `app-server` v2 schema (`ThreadResumeResponse`), the server may not currently filter all plugin capabilities based on this list alone — treat it as a persisted preference rather than a guaranteed hard capability isolation boundary**.
 - **Non-blocking ServerRequest Handler**: Automatically answers bidirectional server requests so headless turns never deadlock:
   - `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` (and legacy `execCommandApproval` / `applyPatchApproval`): only `--mode yolo` auto-approves (`accept`); `--mode workspace` **declines** escalated command and file-change approvals.
@@ -228,10 +228,12 @@ Every file at `~/.gemini/antigravity-cli/delegations/<jobId>.json` follows **Del
   "supervisorPid": 12340,
   "controlSocketPath": "/path/to/.gemini/antigravity-cli/delegations/jobs/cdx-20261215-035927-a1b2c3/control-r1-9f8e7d6c5b.sock",
   "repoRoot": "/abs/path/to/repo",
+  "repoCommonDir": "/abs/path/to/repo/.git",
   "workDir": "/path/to/.gemini/antigravity-cli/delegations/worktrees/cdx-20261215-035927-a1b2c3",
   "isWorktree": true,
   "managedWorktree": true,
   "baseCommit": "0123456789abcdef...",
+  "changedFiles": ["src/settings.tsx"],
   "title": "Implement settings modal",
   "model": "gpt-6.3-astra",
   "effort": "high",

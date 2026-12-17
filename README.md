@@ -167,7 +167,7 @@ agy2codex resume <jobId> --spec /path/to/followup.md --message "Focus on the edg
 agy2codex wait <jobId> --timeout 1800
 ```
 
-`resume` automatically inherits the job's `backend` (`exec` or `app-server`), model/effort/tier, and `disabledPluginIds` unless explicitly overridden (under `app-server`, pass `--clear-disabled-plugins` to forward `disabledPluginIds: []` and clear inherited disabled-plugin preferences).
+`resume` automatically inherits the job's `backend` (`exec` or `app-server`), model/effort/tier, and `disabledPluginIds` unless explicitly overridden (under `app-server`, pass `--clear-disabled-plugins` to forward `disabledPluginIds: []` and clear inherited disabled-plugin preferences; transient thread writer-lock conflicts on `thread/resume` are retried briefly with bounded backoff before failing with a diagnostic message if an external Codex client still holds the lock).
 
 ### 6. Monitor, cancel, takeover, & cleanup / 状态监控、取消、人类接管与清理
 
@@ -201,6 +201,7 @@ agy2codex cleanup --max-age-hours 24
 | **Service Tier (Fast)** | `default` (**Fast OFF**) | `--fast`, `--no-fast`, `--service-tier <fast\|priority\|flex\|standard\|default\|off\|none\|config\|inherit>` | `AGY2CODEX_DEFAULT_SERVICE_TIER` (`DELEGATE_CODEX_DEFAULT_SERVICE_TIER`) |
 | **Delegations Store** | `~/.gemini/antigravity-cli/delegations/` | — | `AGY2CODEX_DIR` (`DELEGATE_CODEX_DIR`) |
 | **Unknown Model Guard** | Strict when `models_cache.json` exists | — | `AGY2CODEX_ALLOW_UNKNOWN_MODEL=1` (`DELEGATE_CODEX_ALLOW_UNKNOWN_MODEL=1`) |
+| **Repeated File Edit Telemetry** | Threshold `2` recent modifying jobs (`<= 0` disables) | — | `AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD` (`DELEGATE_CODEX_REPEATED_FILE_EDITS_THRESHOLD`) |
 
 - **Quality-first effort & Fast guidance / 质量优先的推理深度与 Fast 建议**: Keep `high` effort as the baseline for all code implementation, UI/motion engineering, performance work, bug fixes, and `resume` follow-up rounds (never downgrade `high` to `medium` on follow-up fixes); reserve `--effort medium` strictly for pure read-only Q&A or doc/copy edits. Even if you enable `service_tier = "priority"` in `~/.codex/config.toml` for interactive use, automated delegations default to `service_tier="default"` unless you explicitly opt in with `--fast` (or `--service-tier config` / env override). Settings chosen on `start` are persisted and carried forward automatically on `resume`.
 
@@ -224,7 +225,7 @@ Human User <──> Parent AGY (Architect & Verifier) <──> agy2codex <──
 
 `agy2codex` writes atomic manifest files to `~/.gemini/antigravity-cli/delegations/<jobId>.json` conforming to **Open Delegation Manifest v1** (`"schemaVersion": 1`, `"harness": "agy2codex"`):
 
-- **100% v1 backwards-compatible**: `schemaVersion: 1` and the `state` enum (`starting`, `running`, `done`, `need_parent_input`, `blocked`, `failed`, `human_takeover`, `cancelled`) are unchanged. All new fields (`backend`, `activeTurnId`, `phase`, `runId`, `timings`, `disabledPluginIds`, `controlSocketPath`, `managedWorktree`) are strictly additive and optional.
+- **100% v1 backwards-compatible**: `schemaVersion: 1` and the `state` enum (`starting`, `running`, `done`, `need_parent_input`, `blocked`, `failed`, `human_takeover`, `cancelled`) are unchanged. All new fields (`backend`, `activeTurnId`, `phase`, `runId`, `timings`, `disabledPluginIds`, `controlSocketPath`, `managedWorktree`, `repoCommonDir`, `changedFiles`) are strictly additive and optional. `wait` and `status` also report factual cross-job `repeatedFileEdits` telemetry (`null` when below threshold) scoped to the same root session and repository (spanning worktrees and skipping 0-file read-only jobs).
 - **Strict local finalization vs. external stop semantics**: For local execution results (`done` / `need_parent_input` / `blocked` / `failed`), `phase: "finalizing"` indicates the turn result has been received while the supervisor drains/closes, and terminal state is never published before process exit. By contrast, external stop commands (`cancel` / `takeover`) write the protected state (`cancelled` / `human_takeover`) immediately to fence against races, then stop the worker and verify `childStopped` before releasing the repo lock or launching `takeover --exec` (if stop is unconfirmed, the repo lock is kept and verification is required on retry).
 - Links child Codex sessions (`CDX`) directly beneath their parent Antigravity conversation (`AGY`) in [AGYMonitor](https://github.com/kuen54/AGYMonitor).
 - Streams live progress (`lastTool`, `phase`, `lastEventAt`, `state`, `round`) and bubbles `need_parent_input` / `blocked` / `failed` attention states to the parent.

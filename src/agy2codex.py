@@ -85,6 +85,10 @@ SCRUBBED_CHILD_ENV_VARS = frozenset(
 )
 WORKDIR_DISCOVERY_MIN_INTERVAL = 0.5
 WORKDIR_DISCOVERY_MAX_ATTEMPTS = 12
+DEFAULT_REPEATED_FILE_EDITS_THRESHOLD = 2
+DEFAULT_REPEATED_FILE_EDITS_WINDOW = 6
+MAX_RECORDED_CHANGED_FILES = 200
+MAX_REPEATED_FILE_EDITS_ITEMS = 20
 
 EXIT_CODE_BY_STATE = {
     "done": 0,
@@ -1353,6 +1357,322 @@ def detect_git_info(work_dir: str) -> Tuple[bool, str, Optional[str]]:
     rc_head, head_out = run_git(work_dir, ["rev-parse", "HEAD"])
     base_commit = head_out if rc_head == 0 and head_out else None
     return True, os.path.realpath(root_out), base_commit
+
+
+def detect_git_common_dir(work_dir: str, repo_root: Optional[str] = None) -> str:
+    """Return canonical shared Git common dir across worktrees, or realpath(repo_root) for non-Git dirs."""
+    if work_dir and os.path.isdir(work_dir):
+        rc_common, common_out = run_git(work_dir, ["rev-parse", "--git-common-dir"])
+        if rc_common == 0 and common_out:
+            p = Path(common_out)
+            if not p.is_absolute():
+                p = Path(work_dir) / p
+            return os.path.realpath(str(p))
+    fallback = repo_root or work_dir
+    return os.path.realpath(fallback) if fallback else ""
+
+
+def resolve_repeated_file_edits_threshold() -> int:
+    """Resolve repeated-file-edit telemetry threshold (<=0 disables; default: 2)."""
+    raw = _get_env_with_fallback(
+        "AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD",
+        "DELEGATE_CODEX_REPEATED_FILE_EDITS_THRESHOLD",
+    )
+    if raw is None:
+        return DEFAULT_REPEATED_FILE_EDITS_THRESHOLD
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return DEFAULT_REPEATED_FILE_EDITS_THRESHOLD
+    if val <= 0:
+        return 0
+    return max(2, val)
+
+
+def _normalize_changed_file_path(
+    raw: Any,
+    *,
+    work_dir: Optional[str] = None,
+    repo_root: Optional[str] = None,
+) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    s = cleaned.replace("\\", "/")
+    if os.path.isabs(cleaned):
+        cand_real = os.path.realpath(cleaned).replace("\\", "/")
+        roots: List[str] = []
+        for base in (work_dir, repo_root):
+            if isinstance(base, str) and base.strip():
+                b_norm = base.strip().replace("\\", "/").rstrip("/")
+                if b_norm and b_norm not in roots:
+                    roots.append(b_norm)
+                b_real = os.path.realpath(base).replace("\\", "/").rstrip("/")
+                if b_real and b_real not in roots:
+                    roots.append(b_real)
+        for root in roots:
+            prefix = root + "/"
+            if s.startswith(prefix):
+                s = s[len(prefix) :]
+                break
+            if cand_real.startswith(prefix):
+                s = cand_real[len(prefix) :]
+                break
+    while s.startswith("./"):
+        s = s[2:]
+    s = re.sub(r"/+", "/", s).rstrip("/")
+    return s or None
+
+
+def normalize_changed_files(
+    files: Optional[Sequence[Any]],
+    *,
+    work_dir: Optional[str] = None,
+    repo_root: Optional[str] = None,
+    limit: int = MAX_RECORDED_CHANGED_FILES,
+) -> List[str]:
+    if not files or isinstance(files, (str, bytes)):
+        return []
+    seen: Set[str] = set()
+    for item in files:
+        norm = _normalize_changed_file_path(
+            item, work_dir=work_dir, repo_root=repo_root
+        )
+        if norm:
+            seen.add(norm)
+    ordered = sorted(seen)
+    if limit > 0 and len(ordered) > limit:
+        return ordered[:limit]
+    return ordered
+
+
+def _merge_changed_files(
+    existing: Optional[Sequence[Any]],
+    new_files: Optional[Sequence[Any]],
+    *,
+    work_dir: Optional[str] = None,
+    repo_root: Optional[str] = None,
+) -> List[str]:
+    combined: List[Any] = []
+    if isinstance(existing, list):
+        combined.extend(existing)
+    if isinstance(new_files, list):
+        combined.extend(new_files)
+    return normalize_changed_files(
+        combined,
+        work_dir=work_dir,
+        repo_root=repo_root,
+        limit=MAX_RECORDED_CHANGED_FILES,
+    )
+
+
+def _manifest_session_scope(manifest: Dict[str, Any]) -> Optional[str]:
+    for key in ("rootConversationId", "parentConversationId"):
+        val = manifest.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _manifest_repo_identity(
+    manifest: Dict[str, Any], cache: Dict[Tuple[str, str], str]
+) -> Optional[str]:
+    recorded = manifest.get("repoCommonDir")
+    if isinstance(recorded, str) and recorded.strip():
+        return os.path.realpath(recorded.strip())
+    work_dir = str(manifest.get("workDir") or "").strip()
+    repo_root = str(manifest.get("repoRoot") or "").strip()
+    if not work_dir and not repo_root:
+        return None
+    cache_key = (work_dir, repo_root)
+    if cache_key in cache:
+        return cache[cache_key] or None
+    ident = ""
+    if work_dir and os.path.isdir(work_dir):
+        ident = detect_git_common_dir(work_dir, repo_root or work_dir)
+    elif repo_root and os.path.isdir(repo_root):
+        ident = detect_git_common_dir(repo_root, repo_root)
+    elif repo_root:
+        ident = os.path.realpath(repo_root)
+    elif work_dir:
+        ident = os.path.realpath(work_dir)
+    cache[cache_key] = ident
+    return ident or None
+
+
+def _extract_manifest_changed_files(
+    delegations_dir: Path, manifest: Dict[str, Any]
+) -> List[str]:
+    work_dir = str(manifest.get("workDir") or "")
+    repo_root = str(manifest.get("repoRoot") or "")
+    recorded = manifest.get("changedFiles")
+    if isinstance(recorded, list):
+        return normalize_changed_files(
+            recorded, work_dir=work_dir, repo_root=repo_root
+        )
+    # Legacy manifest fallback: inspect committed result.json if present
+    state = str(manifest.get("state") or "")
+    if state not in VALID_RESULT_STATUSES:
+        return []
+    is_legacy_v1 = ("runId" not in manifest) and ("committedResultRunId" not in manifest)
+    if not is_legacy_v1:
+        committed = manifest.get("committedResultRunId")
+        run_id = manifest.get("runId")
+        if not (isinstance(committed, str) and committed and committed == run_id):
+            return []
+    rpath_str = manifest.get("resultPath")
+    candidate_paths: List[Path] = []
+    if isinstance(rpath_str, str) and rpath_str.strip():
+        candidate_paths.append(Path(rpath_str))
+    job_id = manifest.get("jobId")
+    if isinstance(job_id, str) and job_id.strip():
+        job_dir_str = manifest.get("jobDir")
+        try:
+            jdir = (
+                Path(job_dir_str)
+                if isinstance(job_dir_str, str) and job_dir_str.strip()
+                else job_dir_for(delegations_dir, job_id)
+            )
+            latest_rpath = jdir / "result.json"
+            if latest_rpath not in candidate_paths:
+                candidate_paths.append(latest_rpath)
+        except ValueError:
+            pass
+    for path in candidate_paths:
+        data = read_json_file(path)
+        if isinstance(data, dict) and isinstance(data.get("files_changed"), list):
+            return normalize_changed_files(
+                data["files_changed"], work_dir=work_dir, repo_root=repo_root
+            )
+    return []
+
+
+def compute_repeated_file_edits(
+    delegations_dir: Path,
+    target_manifest: Dict[str, Any],
+    *,
+    threshold: Optional[int] = None,
+    window_jobs: int = DEFAULT_REPEATED_FILE_EDITS_WINDOW,
+) -> Optional[Dict[str, Any]]:
+    """Compute neutral factual telemetry for files edited repeatedly across recent jobs
+    in the same root session and repository (skipping 0-file / read-only jobs).
+    """
+    eff_threshold = (
+        resolve_repeated_file_edits_threshold() if threshold is None else int(threshold)
+    )
+    if eff_threshold <= 0:
+        return None
+    if target_manifest.get("state") not in TERMINAL_STATES:
+        return None
+    target_job_id = target_manifest.get("jobId")
+    if not isinstance(target_job_id, str) or not target_job_id.strip():
+        return None
+    session_id = _manifest_session_scope(target_manifest)
+    if session_id is None:
+        return None
+    repo_cache: Dict[Tuple[str, str], str] = {}
+    repo_identity = _manifest_repo_identity(target_manifest, repo_cache)
+    if repo_identity is None:
+        return None
+    target_files = _extract_manifest_changed_files(delegations_dir, target_manifest)
+    if not target_files:
+        return None
+
+    # Collect finished modifying jobs in the same (session_id, repo_identity)
+    modifying_jobs: List[Tuple[Tuple[str, str, str], str, Set[str]]] = []
+    seen_ids: Set[str] = set()
+
+    def _sort_key(d: Dict[str, Any]) -> Tuple[str, str, str]:
+        ended = str(d.get("endedAt") or "")
+        started = str(d.get("startedAt") or "")
+        return (ended or started, started, str(d.get("jobId") or ""))
+
+    if delegations_dir.is_dir():
+        for entry in sorted(delegations_dir.glob("*.json")):
+            jid = entry.stem
+            try:
+                validate_job_id(jid)
+            except ValueError:
+                continue
+            d = target_manifest if jid == target_job_id else read_json_file(entry)
+            if not isinstance(d, dict) or d.get("jobId") != jid:
+                continue
+            if d.get("state") not in TERMINAL_STATES:
+                continue
+            if _manifest_session_scope(d) != session_id:
+                continue
+            if _manifest_repo_identity(d, repo_cache) != repo_identity:
+                continue
+            files = (
+                target_files
+                if jid == target_job_id
+                else _extract_manifest_changed_files(delegations_dir, d)
+            )
+            if not files:
+                continue
+            modifying_jobs.append((_sort_key(d), jid, set(files)))
+            seen_ids.add(jid)
+
+    if target_job_id not in seen_ids:
+        modifying_jobs.append((_sort_key(target_manifest), target_job_id, set(target_files)))
+
+    modifying_jobs.sort(key=lambda item: item[0])
+    target_idx = -1
+    for idx, (_, jid, _) in enumerate(modifying_jobs):
+        if jid == target_job_id:
+            target_idx = idx
+            break
+    if target_idx < 0:
+        return None
+
+    prefix = modifying_jobs[: target_idx + 1]
+    eff_window = max(eff_threshold, int(window_jobs))
+    recent_slice = prefix[-eff_window:]
+
+    repeated: List[Dict[str, Any]] = []
+    for path in target_files:
+        consec_ids: List[str] = []
+        for _, jid, fset in reversed(prefix):
+            if path in fset:
+                consec_ids.append(jid)
+            else:
+                break
+        consec_count = len(consec_ids)
+
+        recent_ids = [jid for _, jid, fset in recent_slice if path in fset]
+        recent_count = len(recent_ids)
+
+        if consec_count >= eff_threshold or recent_count >= eff_threshold:
+            if consec_count > len(recent_ids):
+                matched_ids = list(reversed(consec_ids))
+            else:
+                matched_ids = recent_ids
+            repeated.append(
+                {
+                    "path": path,
+                    "recentJobs": recent_count,
+                    "consecutiveJobs": consec_count,
+                    "jobIds": matched_ids,
+                }
+            )
+
+    if not repeated:
+        return None
+
+    repeated.sort(
+        key=lambda item: (-item["consecutiveJobs"], -item["recentJobs"], item["path"])
+    )
+    if len(repeated) > MAX_REPEATED_FILE_EDITS_ITEMS:
+        repeated = repeated[:MAX_REPEATED_FILE_EDITS_ITEMS]
+
+    return {
+        "threshold": eff_threshold,
+        "windowJobs": eff_window,
+        "scope": "root_session_repo",
+        "files": repeated,
+    }
 
 
 def collect_git_diff_summary(work_dir: str, base_commit: Optional[str]) -> Tuple[str, str]:
@@ -3329,6 +3649,12 @@ def _run_app_server_supervisor(
                 disk["state"] = r_status
                 disk["resultPath"] = str(result_file)
                 disk["committedResultRunId"] = run_id
+                disk["changedFiles"] = _merge_changed_files(
+                    disk.get("changedFiles"),
+                    parsed_result.get("files_changed"),
+                    work_dir=str(disk.get("workDir") or work_dir),
+                    repo_root=str(disk.get("repoRoot") or repo_root),
+                )
                 if r_status in ("blocked", "failed"):
                     disk["errorSummary"] = (
                         parsed_result.get("blocker_reason")
@@ -4190,6 +4516,12 @@ def run_supervisor(
                 disk["state"] = r_status
                 disk["resultPath"] = str(result_file)
                 disk["committedResultRunId"] = run_id
+                disk["changedFiles"] = _merge_changed_files(
+                    disk.get("changedFiles"),
+                    parsed_result.get("files_changed"),
+                    work_dir=str(disk.get("workDir") or cwd),
+                    repo_root=str(disk.get("repoRoot") or repo_root),
+                )
                 if r_status in ("blocked", "failed"):
                     disk["errorSummary"] = (
                         parsed_result.get("blocker_reason")
@@ -4608,6 +4940,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         return _error_json("invalid_argument", str(exc))
 
     is_git, repo_root, base_commit = detect_git_info(work_dir)
+    repo_common_dir = detect_git_common_dir(work_dir, repo_root)
     if args.worktree and not is_git:
         return _error_json(
             "worktree_requires_git",
@@ -4758,10 +5091,12 @@ def cmd_start(args: argparse.Namespace) -> int:
             "launcherPid": launcher_pid,
             "launcherPidStartTime": launcher_start_time,
             "repoRoot": repo_root,
+            "repoCommonDir": repo_common_dir,
             "workDir": work_dir,
             "isWorktree": bool(args.worktree),
             "managedWorktree": managed_worktree,
             "baseCommit": base_commit,
+            "changedFiles": None,
             "title": _derive_title(args.title, user_prompt),
             "model": model_res["effectiveModel"],
             "effort": model_res["effectiveEffort"],
@@ -4942,6 +5277,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     payload = dict(m)
     payload["alive"] = _is_manifest_process_alive(m)
     payload["manifestPath"] = str(manifest_path_for(delegations_dir, args.job_id))
+    payload["repeatedFileEdits"] = compute_repeated_file_edits(delegations_dir, m)
     _emit_json(payload)
     return 0
 
@@ -5108,6 +5444,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
         "cancelled": "none",
     }
 
+    repeated_file_edits = compute_repeated_file_edits(delegations_dir, m)
+
     _emit_json(
         {
             "jobId": args.job_id,
@@ -5117,6 +5455,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             "result": result_data,
             "gitDiffStat": diff_stat,
             "gitStatus": git_status,
+            "repeatedFileEdits": repeated_file_edits,
         }
     )
     return EXIT_CODE_BY_STATE.get(state, 1)

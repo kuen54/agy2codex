@@ -104,6 +104,26 @@ Optimize wall-clock speed **without sacrificing output quality** (never lower re
 - **Role fit**: Avoid burning 3–4 serial read-only review rounds on slow Codex when faster Antigravity agents can handle initial review passes. Reserve Codex for core implementation, tricky migrations/concurrency fixes, or a crisp final sign-off.
 - **Automatic quality-first contract (`developerInstructions` + footers)**: Under `app-server`, `agy2codex` sends `developerInstructions` on `thread/start` and `thread/resume` (and appends the contract to `exec` footers) anchoring: (a) worker role boundaries (`need_parent_input`, never talk to human directly), (b) output quality first — complete context reading and thorough edge-case verification over rushing, and (c) lossless tool latency (adequate `yield_time_ms` `60000`–`120000` for builds/tests instead of short `poll()` loops, and not spinning on broken throwaway `/tmp` scripts). You do not need to duplicate that boilerplate in every spec.
 
+## Convergence, Fix-Spec & Review Discipline
+
+Prevent patch-stacking loops and over-broad review blockers across both single-thread `resume` rounds and fresh cross-job iterations:
+
+1. **2-Round Circuit Breaker & Stop-on-Regression**:
+   - Monitor both per-job `manifest.round` AND cross-job **`repeatedFileEdits`** reported by `agy2codex wait` / `status` (which tracks files modified across `>= 2` recent modifying jobs in the same root session and repository, automatically spanning worktrees and skipping 0-file read-only jobs).
+   - If the **same module/file fails review or verification for 2 consecutive rounds**, OR a **fix round introduces a new regression** in that module, **STOP** issuing incremental symptom patches.
+   - Pause and re-examine the module's **core invariants, single source of truth, and state/data flow** before delegating another edit — collapse redundant flags/persisted states rather than layering another workaround on top.
+2. **Problem-and-Invariant Fix Specs (Never Prescriptive Micro-Patches)**:
+   - When writing a fix spec for Codex (or handing a fix task to a Swarm worker), provide:
+     1. The **concrete failing counterexample(s)** / reproduction trace;
+     2. The **core invariants** and contract that must hold; and
+     3. Explicit **permission to simplify or consolidate internal state/implementation** within the allowed scope.
+   - **Do NOT** translate review findings into step-by-step ad-hoc micro-patches (e.g., prescribing specific boolean flags, extra persisted fields, or scattered guard branches) that force Codex to pile patches onto patches.
+3. **Calibrated Severity & Root-Cause Review Standard**:
+   - For read-only code or design reviews, separate blocking defects from low-probability defense-in-depth items using a clear severity bar:
+     - **`P0 Blocking`**: Main-path defects, or issues triggered by **1–2 realistic faults**, that cause data loss/corruption, crashes, security/isolation breaches, contract violations, or regressions of existing behavior.
+     - **`P1 Non-Blocking (Tracked)`**: Defense-in-depth edge cases requiring **3+ rare or precisely-timed simultaneous faults**, or non-critical maintainability hardening — record for follow-up tracking, do **not** block gate sign-off.
+   - **Structural Root-Cause Mandate**: Whenever multiple findings share an underlying design flaw (coupled state, split sources of truth, or accumulating ad-hoc flags), explicitly name the structural root cause and recommend consolidating the model instead of prescribing per-symptom patches.
+
 ## Standard Delegation Workflow
 
 ### Step 1: Write a crisp Spec file
@@ -139,6 +159,24 @@ Write a self-contained spec (e.g. under your scratch directory or `/tmp/codex-sp
 - `<exact lint or smoke check command>`
 ```
 
+For **read-only code/design reviews**, use this compact Review Spec pattern (keeping the same `Allowed Files` / `Forbidden Actions` / `Deterministic Verification Commands` sections):
+
+```markdown
+# Task: Read-Only Review — <Scope / Commit Range>
+
+## Goal
+Perform an independent, read-only review of `<diff range or module list>`.
+- Report **ONLY net-new findings** with exact `file:line`, severity, concrete counterexample, and minimal fix direction (no full summary rewrites).
+- **Severity Bar**:
+  - `P0 Blocking`: Main-path defects or issues triggered by 1–2 realistic faults causing data loss/corruption, crash, security/isolation breach, contract breakage, or regression.
+  - `P1 Non-Blocking`: Defense-in-depth edge cases requiring 3+ rare/simultaneous faults or general hardening (log for tracking; do NOT block).
+- **Root-Cause Check**: If >= 2 findings stem from coupled state, split sources of truth, or ad-hoc flags, explicitly call out the structural root cause and recommend model consolidation rather than per-symptom patches.
+- End with an explicit **Gate Verdict**: `PASS (0 P0 Blocking)` or `BLOCKED (N P0 Blocking)`.
+
+## Allowed Files
+- **READ-ONLY**: Do NOT modify, create, or delete any repository files.
+```
+
 ### Step 2: Start, observe/steer (optional), and wait for the Codex job
 
 ```bash
@@ -162,7 +200,7 @@ agy2codex wait <jobId> --timeout 1800 --heartbeat 60
 ```
 
 - `start` returns fast (~1–5s) with `{jobId, harness, backend, state, childThreadId, childPid, repoRoot, workDir, isWorktree, managedWorktree, manifestPath, jobDir}` once Codex reports the thread started (for `--worktree`, `workDir` resolves to the created checkout while `repoRoot` stays the main repository).
-- `wait` blocks cleanly until the job reaches a terminal state (`done`, `need_parent_input`, `blocked`, `failed`, `human_takeover`, `cancelled`), returning combined manifest + parsed `result` + `gitDiffStat` JSON on `stdout` (when Codex exits cleanly and commits a schema-valid `{"status": "failed", ...}` payload matching `committedResultRunId == runId`, `wait` returns that structured `result` object; for uncommitted execution failures—process crash, non-zero exit, `turn.failed`, or missing/invalid/unmatched result—and external stops `cancelled` / `human_takeover`, `wait` returns `result: null` and never leaks a rejected or stale `done` payload):
+- `wait` blocks cleanly until the job reaches a terminal state (`done`, `need_parent_input`, `blocked`, `failed`, `human_takeover`, `cancelled`), returning combined manifest + parsed `result` + `gitDiffStat` + `repeatedFileEdits` JSON on `stdout` (when Codex exits cleanly and commits a schema-valid `{"status": "failed", ...}` payload matching `committedResultRunId == runId`, `wait` returns that structured `result` object; for uncommitted execution failures—process crash, non-zero exit, `turn.failed`, or missing/invalid/unmatched result—and external stops `cancelled` / `human_takeover`, `wait` returns `result: null` and never leaks a rejected or stale `done` payload; `repeatedFileEdits` is `null` unless one or more files modified by this job also appeared in recent modifying jobs in the same root session and repo, default threshold `2`, overridable via `AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD`):
   - Exit code `0`: `done`, `need_parent_input`, or `human_takeover` (normal control-flow handoffs).
   - Exit code `1` / `2` / `3`: `failed` / `blocked` / `cancelled`.
   - Exit code `124`: **Wait window expired only — the Codex job is still running!** Do NOT panic or cancel; simply run `agy2codex wait <jobId> --timeout 1800` again. Make sure your outer tool notification timeout covers `--timeout`.
