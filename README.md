@@ -1,8 +1,16 @@
-# agy2codex
+<p align="center">
+  <img src="assets/logo.png" alt="agy2codex logo" width="320" />
+</p>
 
-**Use Google Antigravity (`agy` + Neon) as your single primary agent & long-horizon orchestrator, and run OpenAI Codex (`gpt-6.3-astra`) behind the scenes as a concurrent, race-safe execution subagent.**
+<h1 align="center">agy2codex</h1>
 
-把 **Google Antigravity（`agy` + Neon）** 当作你唯一需要交互的主 Agent 与长程编排中枢，把 **OpenAI Codex（默认 `gpt-6.3-astra`）** 收编为幕后并发执行的 coding subagent，并通过开放的 Delegation Manifest v1 协议与 [AGYMonitor](https://github.com/kuen54/AGYMonitor) 无缝联动观测。
+<p align="center">
+  <strong>Use Google Antigravity (<code>agy</code> + Neon) as your single primary agent &amp; long-horizon orchestrator, and run OpenAI Codex (<code>gpt-6.3-astra</code>) behind the scenes as a concurrent, race-safe execution subagent.</strong>
+</p>
+
+<p align="center">
+  把 <strong>Google Antigravity（<code>agy</code> + Neon）</strong> 当作你唯一需要交互的主 Agent 与长程编排中枢，把 <strong>OpenAI Codex（默认 <code>gpt-6.3-astra</code>）</strong> 收编为幕后并发执行的 coding subagent，并通过开放的 Delegation Manifest v1 协议与 <a href="https://github.com/kuen54/AGYMonitor">AGYMonitor</a> 无缝联动观测。
+</p>
 
 ---
 
