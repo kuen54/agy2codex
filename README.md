@@ -1,24 +1,53 @@
 # agy2codex
 
-**Keep Google Antigravity (`agy` + Neon) as your primary daily agent & multi-agent orchestrator, and delegate rigorous coding to OpenAI Codex (`gpt-6.3-astra`).**
+**Use Google Antigravity (`agy` + Neon) as your single primary agent & long-horizon orchestrator, and run OpenAI Codex (`gpt-6.3-astra`) behind the scenes as a concurrent, race-safe execution subagent.**
 
-把 **Google Antigravity（`agy` + Neon）** 当作你的日常主力 Agent 与多 Agent 编排中枢，把严谨的代码实现异步委托给 **OpenAI Codex CLI（默认 `gpt-6.3-astra`）**，并通过开放的 Delegation Manifest v1 协议与 [AGYMonitor](https://github.com/kuen54/AGYMonitor) 无缝联动观测。
+把 **Google Antigravity（`agy` + Neon）** 当作你唯一需要交互的主 Agent 与长程编排中枢，把 **OpenAI Codex（默认 `gpt-6.3-astra`）** 收编为幕后并发执行的 coding subagent，并通过开放的 Delegation Manifest v1 协议与 [AGYMonitor](https://github.com/kuen54/AGYMonitor) 无缝联动观测。
 
 ---
 
 ## Why agy2codex? / 为什么做 agy2codex？
 
-1. **Neon excels as a daily primary agent / Neon 极适合做主力日常 Agent**
-   With a unified 1M-token context window, fast throughput, strong communication, long-horizon planning, and creative exploration, Gemini 4 Neon in Antigravity is an ideal daily driver to talk to and plan with.
-   凭借 1M 统一大上下文、高吞吐速度，以及在沟通理解、长程任务推进、架构规划与创意发散上的综合优势，Antigravity 里的 Neon 非常顺手，天然适合做直接和你协作的主 Agent。
-2. **Codex lacks open, programmable multi-agent orchestration / Codex 缺少开放、可编程的高阶多 Agent 编排**
-   While Codex CLI includes built-in hierarchical `spawn_agent` / `collab` subagents, it lacks Antigravity's higher-order orchestration primitives: **peer-to-peer shared-board Swarms**, **code-defined Dynamic Workflows** (deterministic fan-out/pipeline/phase gates), and **cross-vendor model mixing** (e.g., Neon planning + Carbon review + Astra coding).
-   虽然 Codex CLI 已经内置了树状的 `spawn_agent` / `collab` 子代理，但它缺少 Antigravity 这种高阶编排能力：**共享公告板式的对等 Swarm 协作**、**代码级确定性的 Dynamic Workflow（可控 fan-out / 流水线 / 阶段门禁）**，以及**跨厂商模型混编交叉评审**。
-3. **`gpt-6.3-astra` is more rigorous at coding / `gpt-6.3-astra` 写代码更严谨**
-   When turning specs into production code, handling tricky edge cases, complex migrations, and disciplined verification, `gpt-6.3-astra` is tighter and less verbose than Neon.
-   在将方案收敛为生产代码、处理复杂迁移与严密边界、以及克制少废话的测试验证上，`gpt-6.3-astra` 比 Neon 更稳更严谨。
+1. **`gpt-6.3-astra` shines at aesthetics & rigorous coding, but drifts on long-horizon tasks / `gpt-6.3-astra` 审美和写代码都很稳，但意图把控与长程任务容易走偏**
+   `gpt-6.3-astra` delivers crisp UI taste, tight production code, and disciplined edge-case handling—but in long multi-round sessions its intent alignment tends to drift after the first couple of turns. It is much better as a **scoped execution subagent** than as the primary conversational driver.
+   `gpt-6.3-astra` 的界面审美、代码严谨度和边界处理都非常扎实，但在长程任务里经常前两轮聊得很好、做着做着就开始走偏——它更适合作为专注执行的**幕后 subagent**，而不是由人直接长期对话的主 Agent。
+2. **Neon + `agy` nails intent understanding & long-horizon orchestration / Neon 懂意图，`agy` 有成熟的长程编排底座**
+   With a 1M-token context window, strong intent alignment, and native orchestration primitives (**peer-to-peer shared-board Swarms**, **code-defined Dynamic Workflows**, and cross-model review gates), `agy` + Neon is built to talk to the user, hold the big picture, and coordinate complex workstreams.
+   Neon 对用户意图的拿捏非常到位，而 `agy` 原生具备 **Swarm**、**Dynamic Workflow** 等专门服务长程任务的编排能力，天然适合由它统一对接人、管规划、盯验收。
+3. **Single-thread `gpt-6.3-astra` is slow (~35 tok/s) — safe concurrency is the only lossless way to speed up / 单路输出偏慢（实测约 ~35 tok/s），只有并发 subagent 才能不降质量地提速**
+   Running Codex serially on large projects feels sluggish, yet downgrading reasoning effort destroys code quality. Fanning out **multiple concurrent Codex subagents** under `agy` (with isolated Git worktrees) is how you unlock speed without trading away quality.
+   `gpt-6.3-astra` 单路输出速度只有约 35 tok/s，串行干大活非常慢；想提速又不能靠降思考深度（实测会直接拖垮质量）。让 `agy` 并发拉起多路隔离的 Codex subagent，是不掉质量提速的唯一正解。
 
-**Together:** Antigravity (`Neon` + Swarm/Workflow) owns communication, planning, multi-agent orchestration, and final verification; Codex (`gpt-6.3-astra`) runs as an asynchronous, inspectable, race-safe coding specialist behind it.
+**Together:** You talk **only** to `agy` (Neon). `agy2codex` acts as the lightweight glue layer that turns Codex (`gpt-6.3-astra`) into a controllable, concurrent, observable execution team behind `agy`—no window-switching or hand-holding Codex directly.
+
+---
+
+## Why Not Call `codex cli` / `codex app-server` Directly? / 为什么不直接调 `codex cli` 或 `app-server`？
+
+Wiring up a 10-line bash wrapper for a one-off task is easy. Running **multiple concurrent Codex subagents under a parent Agent / Swarm on real multi-hour projects** immediately hits concurrency, deadlock, takeover, and observability pitfalls. `agy2codex` handles that entire control plane in zero-dependency Python:
+
+跑一两次小需求直接调 `codex` 没问题；但只要让主 Agent / Swarm 持续、并发地驱使 Codex 干重活，下面这些工程问题马上会冒出来：
+
+| Problem / 场景痛点 | Raw `codex cli` / `app-server` / 直接调用 | With `agy2codex` / 使用 `agy2codex` |
+| --- | --- | --- |
+| **Concurrent coding / 多路并发防撞** | Multiple agents overwrite each other in the same checkout; manual worktree cleanup risks deleting uncommitted work. | Fenced per-repo single-writer lock + managed `--worktree` isolation with **non-forceful cleanup** (preserves dirty files & unreferenced commits). |
+| **Headless deadlocks & mid-run drift / 后台死锁与中途纠偏** | Unhandled bidirectional approval / user-input requests hang headless runs; fixing drift means killing the process and losing context. | Detached `app-server` supervisor auto-handles server requests, enforces 4-status handoffs back to parent `agy`, and supports live **`steer`** mid-turn. |
+| **Human takeover race / 人工接管抢仓** | Killing a running Codex process looks like a failure and wakes parent retry loops to overwrite your repo while you intervene. | Atomic **`takeover`**: fences `human_takeover` on disk first, sends `turn/interrupt`, verifies child stop before releasing lock, then hands off to `codex resume`. |
+| **Config traps, secrets & lock conflicts / 配置防呆、脱敏与容错** | Inherits `service_tier = "priority"` from `~/.codex/config.toml` silently; leaks host env tokens; fails abruptly on `-32600` writer-lock conflicts. | Fast mode **OFF by default** (`--fast` opt-in), strips `ANTIGRAVITY_*` secrets, bounded backoff retry + clear diagnostics on `thread/resume` writer-lock conflicts. |
+| **Black-box runs & patch loops / 黑盒执行与反复打补丁** | Outer agent only sees a stalled shell command; fresh jobs lose track of files thrashed across rounds. | Live `watch` / `--heartbeat`, **Delegation Manifest v1** (plugs straight into AGYMonitor), and cross-job/cross-worktree **`repeatedFileEdits`** telemetry. |
+
+---
+
+## Battle-Tested in Real Projects / 实战多轮迭代沉淀
+
+`agy2codex` was not written once from CLI docs—it was dogfooded across dozens of real multi-hour refactors and iterated directly from execution logs and token telemetry, pairing the Python harness with a battle-tested [`codex-worker` Skill](skills/codex-worker/SKILL.md):
+
+`agy2codex` 是在真实中大型工程里高强度跑了几十个长程任务、对照执行日志和 token 明细多轮迭代磨出来的，所有踩过的坑都沉淀进了默认策略与配套 Skill：
+
+- **Output quality first — never trade reasoning depth for speed / 质量永远优先，绝不靠降智提速**: Early speed experiments using `--effort medium` collapsed `gpt-6.3-astra` reasoning tokens by >20× and triggered multi-round rework. Defaults and `SKILL.md` now lock in `high` effort across coding, reviews, and `resume` follow-ups; speed comes strictly from parallelism and lossless tooling.
+- **Real parallelism over "fake parallel" Swarms / 治好「开了多 Agent 却还在排队」**: Auditing hundreds of active minutes showed real concurrency stalling at 1.0–1.6× due to linear plans and monolithic 40-minute reviews. `SKILL.md` codifies practical parallel DAG planning and sharded reviews (while respecting genuine sequential dependencies).
+- **Stop single-file patch-stacking loops / 治好单文件越修越乱**: Instead of hardcoding project logic into the CLI, `agy2codex` emits neutral cross-job/cross-worktree `repeatedFileEdits` facts while `SKILL.md` enforces a **2-round circuit breaker** and **counterexample + invariant fix specs** (never prescriptive micro-patches).
+- **Zero third-party dependencies & 154 automated tests / 零第三方依赖 + 154 个自动化单测**: Pure Python 3.9+ stdlib, never mutates `~/.codex/config.toml`, with unit and mock-process integration coverage across locking, crash recovery, worktree safety, and protocol edges.
 
 ---
 
