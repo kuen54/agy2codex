@@ -61,6 +61,7 @@ import app_server_backend  # noqa: E402
 
 RESULT_SCHEMA_SOURCE = SUPPORT_DIR / "result.schema.json"
 SUPPORTED_BACKENDS = ("exec", "app-server")
+SUPPORTED_MODES = ("yolo", "workspace", "readonly")
 DEFAULT_BACKEND = "app-server"
 LEGACY_MANIFEST_BACKEND = "exec"
 
@@ -85,7 +86,7 @@ SCRUBBED_CHILD_ENV_VARS = frozenset(
 )
 WORKDIR_DISCOVERY_MIN_INTERVAL = 0.5
 WORKDIR_DISCOVERY_MAX_ATTEMPTS = 12
-DEFAULT_REPEATED_FILE_EDITS_THRESHOLD = 2
+DEFAULT_REPEATED_FILE_EDITS_THRESHOLD = 3
 DEFAULT_REPEATED_FILE_EDITS_WINDOW = 6
 MAX_RECORDED_CHANGED_FILES = 200
 MAX_REPEATED_FILE_EDITS_ITEMS = 20
@@ -1373,7 +1374,7 @@ def detect_git_common_dir(work_dir: str, repo_root: Optional[str] = None) -> str
 
 
 def resolve_repeated_file_edits_threshold() -> int:
-    """Resolve repeated-file-edit telemetry threshold (<=0 disables; default: 2)."""
+    """Resolve repeated-file-edit telemetry threshold (<=0 disables; default: 3)."""
     raw = _get_env_with_fallback(
         "AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD",
         "DELEGATE_CODEX_REPEATED_FILE_EDITS_THRESHOLD",
@@ -1706,6 +1707,16 @@ class RepoLockError(RuntimeError):
 
 def generate_run_id(round_num: int) -> str:
     return f"r{round_num}-{uuid.uuid4().hex[:10]}"
+
+
+def _uses_repo_lock(is_worktree: bool, mode: Optional[str]) -> bool:
+    """Return True when this job must acquire/maintain the repo-scoped single-writer lock.
+
+    Worktree jobs and read-only jobs skip the repo single-writer lock so multiple concurrent
+    `--mode readonly` reviews/audits can run on the same checkout without blocking each other
+    or interfering with any writer's lock.
+    """
+    return (not bool(is_worktree)) and (str(mode or "yolo") != "readonly")
 
 
 def _manifest_matches_fence(
@@ -2282,6 +2293,7 @@ def reconcile_manifest_liveness(
         else None
     )
     orig_is_worktree = bool(current.get("isWorktree"))
+    orig_uses_repo_lock = _uses_repo_lock(orig_is_worktree, current.get("mode"))
     orig_repo_root = current.get("repoRoot")
 
     is_unix = _is_unix_app_server(current.get("backend"), current.get("appServerUrl"))
@@ -2369,7 +2381,7 @@ def reconcile_manifest_liveness(
                 sock_to_unlink[1],
                 run_id=sock_to_unlink[2],
             )
-        if not orig_is_worktree and isinstance(orig_repo_root, str) and orig_repo_root:
+        if orig_uses_repo_lock and isinstance(orig_repo_root, str) and orig_repo_root:
             if not (is_unix and not remote_confirmed_terminal):
                 release_repo_lock(
                     delegations_dir,
@@ -2749,6 +2761,8 @@ def build_codex_exec_cmd(
         cmd.append("--dangerously-bypass-approvals-and-sandbox")
     elif mode == "workspace":
         cmd.extend(["-c", 'approval_policy="never"', "--sandbox", "workspace-write"])
+    elif mode == "readonly":
+        cmd.extend(["-c", 'approval_policy="never"', "--sandbox", "read-only"])
     else:
         raise ValueError(f"Unsupported mode: {mode}")
 
@@ -2803,6 +2817,15 @@ def build_codex_resume_cmd(
                 'approval_policy="never"',
                 "-c",
                 'sandbox_mode="workspace-write"',
+            ]
+        )
+    elif mode == "readonly":
+        cmd.extend(
+            [
+                "-c",
+                'approval_policy="never"',
+                "-c",
+                'sandbox_mode="read-only"',
             ]
         )
     else:
@@ -2880,6 +2903,8 @@ def _run_app_server_supervisor(
     repo_root: str = cmd_spec["repoRoot"]
     is_worktree: bool = bool(cmd_spec.get("isWorktree"))
     managed_worktree: bool = bool(cmd_spec.get("managedWorktree"))
+    mode: str = str(cmd_spec.get("mode") or "yolo")
+    uses_repo_lock: bool = _uses_repo_lock(is_worktree, mode)
     run_id: Optional[str] = (
         expected_run_id if expected_run_id is not None else cmd_spec.get("runId")
     )
@@ -2897,7 +2922,6 @@ def _run_app_server_supervisor(
     model_arg: Optional[str] = cmd_spec.get("model")
     effort_arg: Optional[str] = cmd_spec.get("effort")
     service_tier_arg: Optional[str] = cmd_spec.get("serviceTier")
-    mode: str = str(cmd_spec.get("mode") or "yolo")
     images: Tuple[str, ...] = tuple(
         str(x) for x in (cmd_spec.get("images") or ()) if isinstance(x, str) and x
     )
@@ -2915,7 +2939,7 @@ def _run_app_server_supervisor(
     # Check whether manifest is missing, already superseded, or no longer active before spawn
     initial_manifest = read_json_file(manifest_path_for(delegations_dir, job_id))
     if initial_manifest is None:
-        if not is_worktree:
+        if uses_repo_lock:
             release_repo_lock(
                 delegations_dir,
                 repo_root,
@@ -2926,10 +2950,13 @@ def _run_app_server_supervisor(
         return 1
     if not _manifest_matches_fence(initial_manifest, job_id, round_num, run_id):
         return 0
+    if not cmd_spec.get("mode") and initial_manifest.get("mode"):
+        mode = str(initial_manifest.get("mode"))
+        uses_repo_lock = _uses_repo_lock(is_worktree, mode)
     if initial_manifest.get("managedWorktree"):
         managed_worktree = True
     if initial_manifest.get("state") not in ACTIVE_STATES:
-        if initial_manifest.get("state") in PROTECTED_EXTERNAL_STATES and not is_worktree:
+        if initial_manifest.get("state") in PROTECTED_EXTERNAL_STATES and uses_repo_lock:
             release_repo_lock(
                 delegations_dir,
                 repo_root,
@@ -2985,7 +3012,7 @@ def _run_app_server_supervisor(
             return disk
 
         update_manifest_locked(delegations_dir, job_id, _fail_prompt)
-        if not is_worktree:
+        if uses_repo_lock:
             release_repo_lock(
                 delegations_dir,
                 repo_root,
@@ -3024,7 +3051,7 @@ def _run_app_server_supervisor(
 
     sup_marked = update_manifest_locked(delegations_dir, job_id, _mark_sup_started)
     if sup_marked is None:
-        if not is_worktree:
+        if uses_repo_lock:
             release_repo_lock(
                 delegations_dir,
                 repo_root,
@@ -3036,7 +3063,7 @@ def _run_app_server_supervisor(
     if init_fenced_out or init_inactive:
         return 0
     if init_externally_stopped:
-        if not is_worktree:
+        if uses_repo_lock:
             release_repo_lock(
                 delegations_dir,
                 repo_root,
@@ -3046,7 +3073,7 @@ def _run_app_server_supervisor(
             )
         return 0
 
-    if not is_worktree:
+    if uses_repo_lock:
         lock_ok = update_repo_lock_pids(
             delegations_dir,
             repo_root,
@@ -3121,7 +3148,7 @@ def _run_app_server_supervisor(
                 raise app_server_backend.AppServerSpawnAbortedError(
                     "Manifest fence or active state lost before spawning app-server"
                 )
-            if not is_worktree and not _verify_repo_lock_owned(
+            if uses_repo_lock and not _verify_repo_lock_owned(
                 delegations_dir,
                 repo_root,
                 job_id,
@@ -3152,7 +3179,7 @@ def _run_app_server_supervisor(
                     disk["lastEventAt"] = now_iso()
                     atomic_write_json(mpath, disk)
                     manifest_child_written = True
-                    if not is_worktree:
+                    if uses_repo_lock:
                         lock_ok = update_repo_lock_pids(
                             delegations_dir,
                             repo_root,
@@ -3246,7 +3273,7 @@ def _run_app_server_supervisor(
             return disk
 
         update_manifest_locked(delegations_dir, job_id, _apply_thread)
-        if not is_worktree and (child_pid is not None or tid):
+        if uses_repo_lock and (child_pid is not None or tid):
             update_repo_lock_pids(
                 delegations_dir,
                 repo_root,
@@ -3295,7 +3322,7 @@ def _run_app_server_supervisor(
                 raise app_server_backend.AppServerTurnStartAbortedError(
                     "Manifest fence or active state lost before sending turn/start"
                 )
-            if not is_worktree and not _verify_repo_lock_owned(
+            if uses_repo_lock and not _verify_repo_lock_owned(
                 delegations_dir,
                 repo_root,
                 job_id,
@@ -3320,7 +3347,7 @@ def _run_app_server_supervisor(
             disk["lastEventAt"] = ts
             atomic_write_json(mpath, disk)
 
-            if not is_worktree:
+            if uses_repo_lock:
                 lock_ok = update_repo_lock_pids(
                     delegations_dir,
                     repo_root,
@@ -3377,7 +3404,7 @@ def _run_app_server_supervisor(
             return disk
 
         update_manifest_locked(delegations_dir, job_id, _clear_rejected)
-        if not is_worktree:
+        if uses_repo_lock:
             update_repo_lock_pids(
                 delegations_dir,
                 repo_root,
@@ -3419,7 +3446,7 @@ def _run_app_server_supervisor(
             return disk
 
         update_manifest_locked(delegations_dir, job_id, _apply_turn)
-        if not is_worktree:
+        if uses_repo_lock:
             update_repo_lock_pids(
                 delegations_dir,
                 repo_root,
@@ -3785,7 +3812,7 @@ def _run_app_server_supervisor(
                 )
         return 1
     finally:
-        if not is_worktree and not spawn_lock_lost:
+        if uses_repo_lock and not spawn_lock_lost:
             try:
                 can_release_lock = True
                 if is_unix_transport and not remote_confirmed_terminal:
@@ -3864,6 +3891,8 @@ def run_supervisor(
     repo_root: str = cmd_spec["repoRoot"]
     is_worktree: bool = bool(cmd_spec.get("isWorktree"))
     managed_worktree: bool = bool(cmd_spec.get("managedWorktree"))
+    mode: str = str(cmd_spec.get("mode") or "yolo")
+    uses_repo_lock: bool = _uses_repo_lock(is_worktree, mode)
     run_id: Optional[str] = (
         expected_run_id if expected_run_id is not None else cmd_spec.get("runId")
     )
@@ -3895,7 +3924,7 @@ def run_supervisor(
     # Check whether manifest is missing, already superseded, or no longer active before spawn
     initial_manifest = read_json_file(manifest_path_for(delegations_dir, job_id))
     if initial_manifest is None:
-        if not is_worktree:
+        if uses_repo_lock:
             release_repo_lock(
                 delegations_dir,
                 repo_root,
@@ -3906,10 +3935,13 @@ def run_supervisor(
         return 1
     if not _manifest_matches_fence(initial_manifest, job_id, round_num, run_id):
         return 0
+    if not cmd_spec.get("mode") and initial_manifest.get("mode"):
+        mode = str(initial_manifest.get("mode"))
+        uses_repo_lock = _uses_repo_lock(is_worktree, mode)
     if initial_manifest.get("managedWorktree"):
         managed_worktree = True
     if initial_manifest.get("state") not in ACTIVE_STATES:
-        if initial_manifest.get("state") in PROTECTED_EXTERNAL_STATES and not is_worktree:
+        if initial_manifest.get("state") in PROTECTED_EXTERNAL_STATES and uses_repo_lock:
             release_repo_lock(
                 delegations_dir,
                 repo_root,
@@ -3971,7 +4003,7 @@ def run_supervisor(
 
     pre_marked = update_manifest_locked(delegations_dir, job_id, _mark_exec_sup_started)
     if pre_marked is None:
-        if not is_worktree:
+        if uses_repo_lock:
             release_repo_lock(
                 delegations_dir,
                 repo_root,
@@ -3983,7 +4015,7 @@ def run_supervisor(
     if pre_fenced_out or pre_inactive:
         return 0
     if pre_externally_stopped:
-        if not is_worktree:
+        if uses_repo_lock:
             release_repo_lock(
                 delegations_dir,
                 repo_root,
@@ -3993,7 +4025,7 @@ def run_supervisor(
             )
         return 0
 
-    if not is_worktree:
+    if uses_repo_lock:
         lock_ok = update_repo_lock_pids(
             delegations_dir,
             repo_root,
@@ -4047,7 +4079,7 @@ def run_supervisor(
             return disk
 
         update_manifest_locked(delegations_dir, job_id, _fail_open)
-        if not is_worktree:
+        if uses_repo_lock:
             release_repo_lock(
                 delegations_dir,
                 repo_root,
@@ -4079,7 +4111,7 @@ def run_supervisor(
         ):
             abort_rc = 1 if pre_spawn_disk is None else 0
             release_lock_on_abort = bool(
-                not is_worktree
+                uses_repo_lock
                 and (
                     pre_spawn_disk is None
                     or (
@@ -4089,7 +4121,7 @@ def run_supervisor(
                     )
                 )
             )
-        elif not is_worktree and not _verify_repo_lock_owned(
+        elif uses_repo_lock and not _verify_repo_lock_owned(
             delegations_dir,
             repo_root,
             job_id,
@@ -4129,7 +4161,7 @@ def run_supervisor(
                 pre_spawn_disk["errorSummary"] = f"Failed to spawn codex: {exc}"
                 atomic_write_json(mpath, pre_spawn_disk)
                 abort_rc = 1
-                release_lock_on_abort = not is_worktree
+                release_lock_on_abort = uses_repo_lock
             else:
                 manifest_child_written = False
                 try:
@@ -4146,7 +4178,7 @@ def run_supervisor(
                     pre_spawn_disk["lastEventAt"] = timings["spawnedAt"]
                     atomic_write_json(mpath, pre_spawn_disk)
                     manifest_child_written = True
-                    if not is_worktree:
+                    if uses_repo_lock:
                         lock_ok = update_repo_lock_pids(
                             delegations_dir,
                             repo_root,
@@ -4650,7 +4682,7 @@ def run_supervisor(
             stderr_fh.close()
         except OSError:
             pass
-        if not is_worktree and not child_still_running:
+        if uses_repo_lock and not child_still_running:
             try:
                 release_repo_lock(
                     delegations_dir,
@@ -4959,19 +4991,9 @@ def cmd_start(args: argparse.Namespace) -> int:
     run_id = generate_run_id(round_num)
     managed_worktree = False
 
-    # Create managed detached Git worktree for app-server --worktree
-    if backend == "app-server" and args.worktree:
-        try:
-            wt_path = app_server_backend.create_managed_worktree(
-                repo_root, delegations_dir, job_id
-            )
-        except (app_server_backend.WorktreeError, ValueError) as exc:
-            return _error_json("worktree_failed", str(exc))
-        work_dir = str(wt_path)
-        managed_worktree = True
-
-    # Acquire repo-scoped single-writer lock unless --worktree
-    if not args.worktree:
+    # Acquire repo-scoped single-writer lock unless --worktree or --mode readonly
+    uses_repo_lock = _uses_repo_lock(bool(args.worktree), args.mode)
+    if uses_repo_lock:
         try:
             acquire_repo_lock(
                 delegations_dir,
@@ -4995,135 +5017,166 @@ def cmd_start(args: argparse.Namespace) -> int:
     spawned = False
     sup_pid: Optional[int] = None
     manifest: Dict[str, Any] = {}
+    worktree_create_error: Optional[str] = None
     try:
-        job_dir.mkdir(parents=True, exist_ok=True)
-        schema_path = _ensure_schema_in_job_dir(job_dir)
-        prompt_file = job_dir / f"round-{round_num}-prompt.md"
-        result_file = job_dir / f"round-{round_num}-result.json"
-        events_file = job_dir / f"round-{round_num}-events.jsonl"
-        stream_file = job_dir / "stream.jsonl"
-        stderr_file = job_dir / f"round-{round_num}-stderr.log"
-        timings_file = job_dir / f"round-{round_num}-timings.json"
-        cmd_json_path = job_dir / f"round-{round_num}-cmd.json"
+        # Hold per-job manifest flock from managed worktree creation through initial manifest
+        # persistence (and pre-manifest rollback) so concurrent untargeted `cleanup --force-worktree`
+        # orphan sweeps serialize cleanly and can never delete a brand-new worktree mid-start.
+        with file_flock(manifest_lock_path_for(delegations_dir, job_id)):
+            if backend == "app-server" and args.worktree:
+                try:
+                    wt_path = app_server_backend.create_managed_worktree(
+                        repo_root, delegations_dir, job_id
+                    )
+                except (app_server_backend.WorktreeError, ValueError) as exc:
+                    worktree_create_error = str(exc)
+                else:
+                    work_dir = str(wt_path)
+                    managed_worktree = True
 
-        full_prompt = f"{user_prompt}\n\n{PROTOCOL_FOOTER_START}\n"
-        atomic_write_text(prompt_file, full_prompt)
+            if worktree_create_error is None:
+                try:
+                    job_dir.mkdir(parents=True, exist_ok=True)
+                    schema_path = _ensure_schema_in_job_dir(job_dir)
+                    prompt_file = job_dir / f"round-{round_num}-prompt.md"
+                    result_file = job_dir / f"round-{round_num}-result.json"
+                    events_file = job_dir / f"round-{round_num}-events.jsonl"
+                    stream_file = job_dir / "stream.jsonl"
+                    stderr_file = job_dir / f"round-{round_num}-stderr.log"
+                    timings_file = job_dir / f"round-{round_num}-timings.json"
+                    cmd_json_path = job_dir / f"round-{round_num}-cmd.json"
 
-        argv: List[str] = []
-        if backend == "exec":
-            assert codex_bin is not None
-            argv = build_codex_exec_cmd(
-                codex_bin=codex_bin,
-                work_dir=work_dir,
-                mode=args.mode,
-                schema_path=schema_path,
-                result_path=result_file,
-                cli_model=model_res["cliModel"],
-                cli_effort=model_res["cliEffort"],
-                worktree=bool(args.worktree),
-                is_git_repo=is_git,
-                images=images,
-                cli_service_tier=tier_res["cliServiceTier"],
-            )
+                    full_prompt = f"{user_prompt}\n\n{PROTOCOL_FOOTER_START}\n"
+                    atomic_write_text(prompt_file, full_prompt)
 
-        atomic_write_json(
-            cmd_json_path,
-            {
-                "backend": backend,
-                "argv": argv,
-                "codexBin": codex_bin,
-                "appServerUrl": custom_app_server_url or "stdio://",
-                "disabledPluginIds": disabled_plugins,
-                "cwd": work_dir,
-                "workDir": work_dir,
-                "model": model_res["cliModel"],
-                "effort": model_res["cliEffort"],
-                "serviceTier": tier_res["cliServiceTier"],
-                "mode": args.mode,
-                "promptFile": str(prompt_file),
-                "resultFile": str(result_file),
-                "eventsFile": str(events_file),
-                "streamFile": str(stream_file),
-                "stderrFile": str(stderr_file),
-                "schemaFile": str(schema_path),
-                "timingsFile": str(timings_file),
-                "images": list(images),
-                "resumeThreadId": None,
-                "repoRoot": repo_root,
-                "isWorktree": bool(args.worktree),
-                "managedWorktree": managed_worktree,
-                "isResume": False,
-                "round": round_num,
-                "runId": run_id,
-            },
-        )
+                    argv: List[str] = []
+                    if backend == "exec":
+                        assert codex_bin is not None
+                        argv = build_codex_exec_cmd(
+                            codex_bin=codex_bin,
+                            work_dir=work_dir,
+                            mode=args.mode,
+                            schema_path=schema_path,
+                            result_path=result_file,
+                            cli_model=model_res["cliModel"],
+                            cli_effort=model_res["cliEffort"],
+                            worktree=bool(args.worktree),
+                            is_git_repo=is_git,
+                            images=images,
+                            cli_service_tier=tier_res["cliServiceTier"],
+                        )
 
-        started_iso = now_iso()
-        launcher_pid = os.getpid()
-        launcher_start_time = _get_pid_start_time(launcher_pid)
-        manifest = {
-            "schemaVersion": SCHEMA_VERSION,
-            "harness": HARNESS_NAME,
-            "backend": backend,
-            "appServerUrl": custom_app_server_url,
-            "disabledPluginIds": disabled_plugins,
-            "activeTurnId": None,
-            "lastTurnId": None,
-            "lastTurnRunId": None,
-            "remoteTurnConfirmedTerminal": None,
-            "remoteTurnSubmitUncertain": False,
-            "preSubmitTurnIds": None,
-            "stopPending": False,
-            "stopPendingRunId": None,
-            "controlSocketPath": None,
-            "controlSocketStat": None,
-            "jobId": job_id,
-            "parentConversationId": parent_id,
-            "rootConversationId": root_id,
-            "parentAppDataDir": str(get_app_data_dir()),
-            "parentSource": "antigravity",
-            "childSource": "codex",
-            "childThreadId": None,
-            "childPid": None,
-            "childPidStartTime": None,
-            "supervisorPid": None,
-            "supervisorPidStartTime": None,
-            "launcherPid": launcher_pid,
-            "launcherPidStartTime": launcher_start_time,
-            "repoRoot": repo_root,
-            "repoCommonDir": repo_common_dir,
-            "workDir": work_dir,
-            "isWorktree": bool(args.worktree),
-            "managedWorktree": managed_worktree,
-            "baseCommit": base_commit,
-            "changedFiles": None,
-            "title": _derive_title(args.title, user_prompt),
-            "model": model_res["effectiveModel"],
-            "effort": model_res["effectiveEffort"],
-            "serviceTier": tier_res["effectiveServiceTier"],
-            "explicitModel": model_res["cliModel"],
-            "explicitEffort": model_res["cliEffort"],
-            "explicitServiceTier": tier_res["cliServiceTier"],
-            "mode": args.mode,
-            "round": round_num,
-            "runId": run_id,
-            "committedResultRunId": None,
-            "maxRounds": args.max_rounds,
-            "state": "starting",
-            "phase": None,
-            "timings": None,
-            "tokenUsage": None,
-            "lastTool": None,
-            "lastEventAt": started_iso,
-            "startedAt": started_iso,
-            "endedAt": None,
-            "errorSummary": None,
-            "takeoverCommand": None,
-            "jobDir": str(job_dir),
-            "resultPath": str(result_file),
-        }
-        atomic_write_json(mpath, manifest)
-        manifest_written = True
+                    atomic_write_json(
+                        cmd_json_path,
+                        {
+                            "backend": backend,
+                            "argv": argv,
+                            "codexBin": codex_bin,
+                            "appServerUrl": custom_app_server_url or "stdio://",
+                            "disabledPluginIds": disabled_plugins,
+                            "cwd": work_dir,
+                            "workDir": work_dir,
+                            "model": model_res["cliModel"],
+                            "effort": model_res["cliEffort"],
+                            "serviceTier": tier_res["cliServiceTier"],
+                            "mode": args.mode,
+                            "promptFile": str(prompt_file),
+                            "resultFile": str(result_file),
+                            "eventsFile": str(events_file),
+                            "streamFile": str(stream_file),
+                            "stderrFile": str(stderr_file),
+                            "schemaFile": str(schema_path),
+                            "timingsFile": str(timings_file),
+                            "images": list(images),
+                            "resumeThreadId": None,
+                            "repoRoot": repo_root,
+                            "isWorktree": bool(args.worktree),
+                            "managedWorktree": managed_worktree,
+                            "isResume": False,
+                            "round": round_num,
+                            "runId": run_id,
+                        },
+                    )
+
+                    started_iso = now_iso()
+                    launcher_pid = os.getpid()
+                    launcher_start_time = _get_pid_start_time(launcher_pid)
+                    manifest = {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "harness": HARNESS_NAME,
+                        "backend": backend,
+                        "appServerUrl": custom_app_server_url,
+                        "disabledPluginIds": disabled_plugins,
+                        "activeTurnId": None,
+                        "lastTurnId": None,
+                        "lastTurnRunId": None,
+                        "remoteTurnConfirmedTerminal": None,
+                        "remoteTurnSubmitUncertain": False,
+                        "preSubmitTurnIds": None,
+                        "stopPending": False,
+                        "stopPendingRunId": None,
+                        "controlSocketPath": None,
+                        "controlSocketStat": None,
+                        "jobId": job_id,
+                        "parentConversationId": parent_id,
+                        "rootConversationId": root_id,
+                        "parentAppDataDir": str(get_app_data_dir()),
+                        "parentSource": "antigravity",
+                        "childSource": "codex",
+                        "childThreadId": None,
+                        "childPid": None,
+                        "childPidStartTime": None,
+                        "supervisorPid": None,
+                        "supervisorPidStartTime": None,
+                        "launcherPid": launcher_pid,
+                        "launcherPidStartTime": launcher_start_time,
+                        "repoRoot": repo_root,
+                        "repoCommonDir": repo_common_dir,
+                        "workDir": work_dir,
+                        "isWorktree": bool(args.worktree),
+                        "managedWorktree": managed_worktree,
+                        "baseCommit": base_commit,
+                        "changedFiles": None,
+                        "title": _derive_title(args.title, user_prompt),
+                        "model": model_res["effectiveModel"],
+                        "effort": model_res["effectiveEffort"],
+                        "serviceTier": tier_res["effectiveServiceTier"],
+                        "explicitModel": model_res["cliModel"],
+                        "explicitEffort": model_res["cliEffort"],
+                        "explicitServiceTier": tier_res["cliServiceTier"],
+                        "mode": args.mode,
+                        "round": round_num,
+                        "runId": run_id,
+                        "committedResultRunId": None,
+                        "maxRounds": args.max_rounds,
+                        "state": "starting",
+                        "phase": None,
+                        "timings": None,
+                        "tokenUsage": None,
+                        "lastTool": None,
+                        "lastEventAt": started_iso,
+                        "startedAt": started_iso,
+                        "endedAt": None,
+                        "errorSummary": None,
+                        "takeoverCommand": None,
+                        "jobDir": str(job_dir),
+                        "resultPath": str(result_file),
+                    }
+                    atomic_write_json(mpath, manifest)
+                    manifest_written = True
+                except Exception:
+                    if managed_worktree and not manifest_written:
+                        try:
+                            app_server_backend.remove_managed_worktree(
+                                repo_root, delegations_dir, job_id, work_dir, force=False
+                            )
+                        except Exception:
+                            pass
+                        managed_worktree = False
+                    raise
+
+        if worktree_create_error is not None:
+            return _error_json("worktree_failed", worktree_create_error)
 
         pre_sup_disk = read_manifest_locked(delegations_dir, job_id)
         if (
@@ -5168,7 +5221,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                     )
                 except Exception:
                     pass
-            if not args.worktree:
+            if uses_repo_lock:
                 release_repo_lock(
                     delegations_dir,
                     repo_root,
@@ -5191,7 +5244,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             return disk
 
         update_manifest_locked(delegations_dir, job_id, _set_sup)
-        if not args.worktree:
+        if uses_repo_lock:
             update_repo_lock_pids(
                 delegations_dir,
                 repo_root,
@@ -5335,6 +5388,23 @@ def _format_wait_heartbeat(
     return " ".join(parts)
 
 
+def _format_repeated_file_edits_notice(
+    repeated_file_edits: Dict[str, Any],
+) -> Optional[str]:
+    files = repeated_file_edits.get("files")
+    if not isinstance(files, list) or not files:
+        return None
+    threshold = repeated_file_edits.get("threshold")
+    top = files[0] if isinstance(files[0], dict) else {}
+    top_path = str(top.get("path") or "")
+    top_recent = top.get("recentJobs")
+    top_consec = top.get("consecutiveJobs")
+    return (
+        f"[agy2codex] repeatedFileEdits: {len(files)} file(s) modified across "
+        f">={threshold} recent jobs (top: {top_path} recent={top_recent} consecutive={top_consec})"
+    )
+
+
 def cmd_wait(args: argparse.Namespace) -> int:
     try:
         validate_job_id(args.job_id)
@@ -5445,6 +5515,11 @@ def cmd_wait(args: argparse.Namespace) -> int:
     }
 
     repeated_file_edits = compute_repeated_file_edits(delegations_dir, m)
+    if repeated_file_edits is not None:
+        notice = _format_repeated_file_edits_notice(repeated_file_edits)
+        if notice:
+            sys.stderr.write(notice + "\n")
+            sys.stderr.flush()
 
     _emit_json(
         {
@@ -5730,12 +5805,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 reason=wt_reason,
             )
     mode = str(m.get("mode") or "yolo")
+    uses_repo_lock = _uses_repo_lock(is_worktree, mode)
     is_git, _, _ = detect_git_info(work_dir)
     prev_round = int(m.get("round") or 1)
     new_round = prev_round + 1
     run_id = generate_run_id(new_round)
 
-    if not is_worktree:
+    if uses_repo_lock:
         try:
             acquire_repo_lock(
                 delegations_dir,
@@ -5840,7 +5916,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
         prep_res = update_manifest_locked(delegations_dir, args.job_id, _prep_resume)
         if prep_res is None:
-            if not is_worktree:
+            if uses_repo_lock:
                 release_repo_lock(
                     delegations_dir,
                     repo_root,
@@ -5853,7 +5929,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 f"Job manifest disappeared during resume preparation: {args.job_id}",
             )
         if race_error is not None or not prep_committed:
-            if not is_worktree:
+            if uses_repo_lock:
                 release_repo_lock(
                     delegations_dir,
                     repo_root,
@@ -5965,7 +6041,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     update_manifest_locked(delegations_dir, args.job_id, _rollback_failed_resume)
                 except Exception:
                     pass
-            if not is_worktree:
+            if uses_repo_lock:
                 release_repo_lock(
                     delegations_dir,
                     repo_root,
@@ -5987,7 +6063,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             return disk
 
         update_manifest_locked(delegations_dir, args.job_id, _set_sup)
-        if not is_worktree:
+        if uses_repo_lock:
             update_repo_lock_pids(
                 delegations_dir,
                 repo_root,
@@ -6736,6 +6812,7 @@ def _stop_job_processes_and_verify(
     orig_run_id = manifest.get("runId")
     repo_root = manifest.get("repoRoot")
     is_worktree = bool(manifest.get("isWorktree"))
+    uses_repo_lock = _uses_repo_lock(is_worktree, manifest.get("mode"))
     check_launcher = (orig_state == "starting") or bool(orig_stop_pending)
 
     cur_m: Dict[str, Any] = dict(manifest)
@@ -6973,7 +7050,7 @@ def _stop_job_processes_and_verify(
         child_stopped = False
 
     if handoff_committed and not fenced_out:
-        if not is_worktree and isinstance(repo_root, str) and repo_root:
+        if uses_repo_lock and isinstance(repo_root, str) and repo_root:
             release_repo_lock(
                 delegations_dir,
                 repo_root,
@@ -6998,7 +7075,7 @@ def _stop_job_processes_and_verify(
                 clear_socket=sup_stopped,
                 unlink_socket=sup_stopped,
             )
-            if not is_worktree and isinstance(repo_root, str) and repo_root:
+            if uses_repo_lock and isinstance(repo_root, str) and repo_root:
                 latest_m = read_manifest_locked(delegations_dir, job_id) or cur_m
                 cur_turn = _current_run_turn_id(latest_m, orig_run_id) or orig_active_turn_id
                 update_repo_lock_pids(
@@ -7110,6 +7187,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
             ht_url = updated.get("appServerUrl")
             ht_repo_root = updated.get("repoRoot")
             ht_is_worktree = bool(updated.get("isWorktree"))
+            ht_uses_repo_lock = _uses_repo_lock(ht_is_worktree, updated.get("mode"))
             ht_handoff_key = _handoff_snapshot_key(updated, ht_run_id)
 
             def _no_unconfirmed_local_pids(m_snap: Dict[str, Any]) -> bool:
@@ -7177,7 +7255,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
                 if (
                     committed_reprobe
                     and local_clear
-                    and not ht_is_worktree
+                    and ht_uses_repo_lock
                     and isinstance(ht_repo_root, str)
                     and ht_repo_root
                 ):
@@ -7532,11 +7610,65 @@ def _inspect_managed_worktree_dry_run(
     delegations_dir: Path,
     job_id: str,
     worktree_path: str,
+    *,
+    force: bool = False,
+    repo_common_dir: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Strictly read-only check sharing inspect_managed_worktree_for_cleanup with actual cleanup."""
     return app_server_backend.inspect_managed_worktree_for_cleanup(
-        repo_root, delegations_dir, job_id, worktree_path
+        repo_root,
+        delegations_dir,
+        job_id,
+        worktree_path,
+        force=force,
+        repo_common_dir=repo_common_dir,
     )
+
+
+def _has_any_recorded_pid(manifest: Dict[str, Any]) -> bool:
+    for key in ("supervisorPid", "childPid", "launcherPid"):
+        val = manifest.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return True
+    return False
+
+
+def _is_managed_worktree_already_absent(
+    repo_root: Optional[str],
+    repo_common_dir: Optional[str],
+    delegations_dir: Path,
+    job_id: str,
+    worktree_path: str,
+) -> bool:
+    """Return True iff the validated managed worktree path does not exist on disk
+    (not even as a symlink) AND is not registered in its parent Git repository.
+    """
+    expected_wt, shape_err = app_server_backend._validate_worktree_path_shape(
+        delegations_dir, job_id, worktree_path
+    )
+    if expected_wt is None or shape_err is not None:
+        return False
+    if os.path.islink(app_server_backend._strip_trailing_sep(expected_wt)):
+        return False
+    if expected_wt.exists():
+        return False
+
+    prune_target = app_server_backend.resolve_worktree_prune_target(
+        repo_root, None, repo_common_dir=repo_common_dir
+    )
+    if prune_target is not None:
+        git_target, is_git_dir = prune_target
+        if is_git_dir:
+            reg, _ = app_server_backend._list_registered_worktrees(
+                git_target, timeout=10.0, is_git_dir=True
+            )
+        else:
+            reg, _ = app_server_backend._list_registered_worktrees(
+                git_target, timeout=10.0
+            )
+        if reg is None or expected_wt in reg:
+            return False
+    return True
 
 
 def cmd_cleanup(args: argparse.Namespace) -> int:
@@ -7547,190 +7679,147 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     except ValueError as exc:
         return _error_json("invalid_argument", str(exc), exit_code=2)
 
+    raw_target_jobs = getattr(args, "job", None) or []
+    target_jobs: List[str] = []
+    seen_target_jobs: Set[str] = set()
+    for raw_jid in raw_target_jobs:
+        try:
+            safe_jid = validate_job_id(str(raw_jid))
+        except ValueError as exc:
+            return _error_json("invalid_job_id", str(exc))
+        if safe_jid not in seen_target_jobs:
+            seen_target_jobs.add(safe_jid)
+            target_jobs.append(safe_jid)
+
+    targeted_mode = len(target_jobs) > 0
+    worktree_only = bool(getattr(args, "worktree_only", False))
+    force_worktree = bool(getattr(args, "force_worktree", False))
+
     delegations_dir = get_delegations_dir()
     max_age_sec = max_age_hours * 3600.0
     dry_run = bool(args.dry_run)
 
+    not_found_jobs: List[str] = []
     removed_jobs: List[str] = []
     removed_worktrees: List[str] = []
+    orphan_worktrees: List[str] = []
     preserved_worktrees: List[Dict[str, str]] = []
     skipped_jobs: List[Dict[str, str]] = []
     kept_jobs = 0
     removed_locks: List[str] = []
+    repos_to_prune: Set[Tuple[str, bool]] = set()
 
-    if delegations_dir.is_dir():
+    def _record_blocked_job(
+        cur_m: Dict[str, Any], jid: str, reason: str, *, always_report: bool = False
+    ) -> None:
+        if always_report or targeted_mode or worktree_only or force_worktree:
+            skipped_jobs.append({"jobId": jid, "reason": reason})
+            if cur_m.get("managedWorktree"):
+                preserved_worktrees.append(
+                    {
+                        "jobId": jid,
+                        "workDir": str(cur_m.get("workDir") or ""),
+                        "reason": reason,
+                    }
+                )
+
+    candidates: List[Tuple[str, Path]] = []
+    if targeted_mode:
+        for jid in target_jobs:
+            entry = manifest_path_for(delegations_dir, jid)
+            if not entry.is_file():
+                not_found_jobs.append(jid)
+                continue
+            candidates.append((jid, entry))
+    elif delegations_dir.is_dir():
         for entry in sorted(delegations_dir.glob("*.json")):
-            job_id = entry.stem
+            jid = entry.stem
             try:
-                validate_job_id(job_id)
+                validate_job_id(jid)
             except ValueError:
                 continue
+            candidates.append((jid, entry))
 
-            if dry_run:
-                # Strictly read-only: NEVER call mutating reconcile_manifest_liveness
-                # and NEVER create/touch flock files, manifests, locks, or worktrees!
-                cur = read_json_file(entry)
-                if cur is None:
-                    continue
-                now = now_utc()
-                is_unix_cur = _is_unix_app_server(cur.get("backend"), cur.get("appServerUrl"))
-                if cur.get("state") in ACTIVE_STATES:
-                    if _is_manifest_process_alive(cur):
-                        kept_jobs += 1
-                        continue
-                    if cur.get("state") == "starting" and cur.get("supervisorPid") is None:
-                        start_ref = parse_iso(cur.get("lastEventAt")) or parse_iso(cur.get("startedAt"))
-                        if start_ref and (now - start_ref).total_seconds() < 2.0:
-                            kept_jobs += 1
-                            continue
-                    # Dead-supervisor active job: would be reconciled to failed at `now`
-                    if is_unix_cur and (
-                        cur.get("childThreadId")
-                        or cur.get("remoteTurnConfirmedTerminal") is False
-                        or bool(cur.get("remoteTurnSubmitUncertain"))
-                    ):
-                        cur_turn_id = _current_run_turn_id(cur)
-                        if _is_unix_turn_still_active_or_unknown(
-                            cur.get("appServerUrl"),
-                            cur.get("childThreadId"),
-                            cur_turn_id,
-                            pre_submit_turn_ids=cur.get("preSubmitTurnIds"),
-                            submit_uncertain=(
-                                bool(cur.get("remoteTurnSubmitUncertain")) and cur_turn_id is None
-                            ),
-                        ):
-                            kept_jobs += 1
-                            skipped_jobs.append(
-                                {"jobId": job_id, "reason": "remote_turn_not_confirmed_stopped"}
-                            )
-                            continue
-                    age_sec = 0.0
-                else:
-                    if cur.get("state") not in TERMINAL_STATES:
-                        kept_jobs += 1
-                        continue
-                    if _is_manifest_process_alive(cur):
-                        kept_jobs += 1
-                        continue
-                    if _has_pending_stop(cur) and is_unix_cur:
-                        cur_turn_id = _current_run_turn_id(cur)
-                        if _is_unix_turn_still_active_or_unknown(
-                            cur.get("appServerUrl"),
-                            cur.get("childThreadId"),
-                            cur_turn_id,
-                            pre_submit_turn_ids=cur.get("preSubmitTurnIds"),
-                            submit_uncertain=(
-                                bool(cur.get("remoteTurnSubmitUncertain")) and cur_turn_id is None
-                            ),
-                        ):
-                            kept_jobs += 1
-                            skipped_jobs.append(
-                                {"jobId": job_id, "reason": "remote_turn_not_confirmed_stopped"}
-                            )
-                            continue
-                    if (
-                        is_unix_cur
-                        and (
-                            cur.get("remoteTurnConfirmedTerminal") is False
-                            or bool(cur.get("remoteTurnSubmitUncertain"))
-                        )
-                        and _is_unix_turn_still_active_or_unknown(
-                            cur.get("appServerUrl"),
-                            cur.get("childThreadId"),
-                            _current_run_turn_id(cur),
-                            pre_submit_turn_ids=cur.get("preSubmitTurnIds"),
-                            submit_uncertain=(
-                                bool(cur.get("remoteTurnSubmitUncertain"))
-                                and _current_run_turn_id(cur) is None
-                            ),
-                        )
-                    ):
-                        kept_jobs += 1
-                        skipped_jobs.append(
-                            {"jobId": job_id, "reason": "remote_turn_not_confirmed_stopped"}
-                        )
-                        continue
-                    ref_dt = parse_iso(cur.get("endedAt")) or parse_iso(cur.get("lastEventAt"))
-                    if ref_dt is None:
-                        try:
-                            ref_dt = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
-                        except OSError:
-                            ref_dt = now
-                    age_sec = (now - ref_dt).total_seconds()
-
-                if age_sec < max_age_sec:
+    for job_id, entry in candidates:
+        if dry_run:
+            # Strictly read-only: NEVER call mutating reconcile_manifest_liveness
+            # and NEVER create/touch flock files, manifests, locks, or worktrees!
+            cur = read_json_file(entry)
+            if cur is None:
+                if targeted_mode:
+                    not_found_jobs.append(job_id)
+                continue
+            now = now_utc()
+            is_unix_cur = _is_unix_app_server(cur.get("backend"), cur.get("appServerUrl"))
+            if cur.get("state") in ACTIVE_STATES:
+                if _is_manifest_process_alive(cur) or not _has_any_recorded_pid(cur):
                     kept_jobs += 1
+                    _record_blocked_job(cur, job_id, "job_active")
                     continue
-
-                if cur.get("managedWorktree"):
-                    wt_dir = cur.get("workDir")
-                    wt_repo = cur.get("repoRoot")
-                    if not (
-                        isinstance(wt_dir, str)
-                        and wt_dir
-                        and isinstance(wt_repo, str)
-                        and wt_repo
+                if cur.get("state") == "starting" and cur.get("supervisorPid") is None:
+                    start_ref = parse_iso(cur.get("lastEventAt")) or parse_iso(cur.get("startedAt"))
+                    if start_ref and (now - start_ref).total_seconds() < 2.0:
+                        kept_jobs += 1
+                        _record_blocked_job(cur, job_id, "job_active")
+                        continue
+                # Dead-supervisor active job: would be reconciled to failed at `now`
+                if is_unix_cur and (
+                    cur.get("childThreadId")
+                    or cur.get("remoteTurnConfirmedTerminal") is False
+                    or bool(cur.get("remoteTurnSubmitUncertain"))
+                ):
+                    cur_turn_id = _current_run_turn_id(cur)
+                    if _is_unix_turn_still_active_or_unknown(
+                        cur.get("appServerUrl"),
+                        cur.get("childThreadId"),
+                        cur_turn_id,
+                        pre_submit_turn_ids=cur.get("preSubmitTurnIds"),
+                        submit_uncertain=(
+                            bool(cur.get("remoteTurnSubmitUncertain")) and cur_turn_id is None
+                        ),
                     ):
-                        reason = "invalid_worktree_metadata"
-                        preserved_worktrees.append(
-                            {
-                                "jobId": job_id,
-                                "workDir": str(wt_dir or ""),
-                                "reason": reason,
-                            }
-                        )
-                        skipped_jobs.append({"jobId": job_id, "reason": reason})
                         kept_jobs += 1
-                        continue
-                    ok_wt, reason = app_server_backend.inspect_managed_worktree_for_cleanup(
-                        wt_repo, delegations_dir, job_id, wt_dir
-                    )
-                    if not ok_wt:
-                        preserved_worktrees.append(
-                            {
-                                "jobId": job_id,
-                                "workDir": str(wt_dir),
-                                "reason": reason,
-                            }
+                        _record_blocked_job(
+                            cur,
+                            job_id,
+                            "remote_turn_not_confirmed_stopped",
+                            always_report=True,
                         )
-                        skipped_jobs.append({"jobId": job_id, "reason": reason})
-                        kept_jobs += 1
                         continue
-                    removed_worktrees.append(str(Path(wt_dir).resolve()))
-
-                removed_jobs.append(job_id)
-                continue
-
-            m = reconcile_manifest_liveness(delegations_dir, job_id)
-            if m is None:
-                continue
-            if m.get("state") in ACTIVE_STATES:
-                kept_jobs += 1
-                continue
-            observed_round = m.get("round")
-            observed_run_id = m.get("runId")
-
-            # Hold external per-job flock BEFORE re-reading manifest & checking eligibility
-            with file_flock(manifest_lock_path_for(delegations_dir, job_id)):
-                cur = read_json_file(entry)
-                if cur is None:
-                    continue
+                age_sec = 0.0
+            else:
                 if cur.get("state") not in TERMINAL_STATES:
                     kept_jobs += 1
-                    continue
-                if cur.get("round") != observed_round or cur.get("runId") != observed_run_id:
-                    kept_jobs += 1
+                    _record_blocked_job(cur, job_id, "job_not_terminal")
                     continue
                 if _is_manifest_process_alive(cur):
                     kept_jobs += 1
+                    _record_blocked_job(cur, job_id, "process_alive")
                     continue
-                is_unix_cur = _is_unix_app_server(cur.get("backend"), cur.get("appServerUrl"))
+                if _has_pending_stop(cur) and is_unix_cur:
+                    cur_turn_id = _current_run_turn_id(cur)
+                    if _is_unix_turn_still_active_or_unknown(
+                        cur.get("appServerUrl"),
+                        cur.get("childThreadId"),
+                        cur_turn_id,
+                        pre_submit_turn_ids=cur.get("preSubmitTurnIds"),
+                        submit_uncertain=(
+                            bool(cur.get("remoteTurnSubmitUncertain")) and cur_turn_id is None
+                        ),
+                    ):
+                        kept_jobs += 1
+                        _record_blocked_job(
+                            cur,
+                            job_id,
+                            "remote_turn_not_confirmed_stopped",
+                            always_report=True,
+                        )
+                        continue
                 if (
                     is_unix_cur
                     and (
                         cur.get("remoteTurnConfirmedTerminal") is False
                         or bool(cur.get("remoteTurnSubmitUncertain"))
-                        or _has_pending_stop(cur)
                     )
                     and _is_unix_turn_still_active_or_unknown(
                         cur.get("appServerUrl"),
@@ -7744,12 +7833,13 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                     )
                 ):
                     kept_jobs += 1
-                    skipped_jobs.append(
-                        {"jobId": job_id, "reason": "remote_turn_not_confirmed_stopped"}
+                    _record_blocked_job(
+                        cur,
+                        job_id,
+                        "remote_turn_not_confirmed_stopped",
+                        always_report=True,
                     )
                     continue
-
-                now = now_utc()
                 ref_dt = parse_iso(cur.get("endedAt")) or parse_iso(cur.get("lastEventAt"))
                 if ref_dt is None:
                     try:
@@ -7757,70 +7847,393 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                     except OSError:
                         ref_dt = now
                 age_sec = (now - ref_dt).total_seconds()
-                if age_sec < max_age_sec:
+
+            if (not targeted_mode) and age_sec < max_age_sec:
+                kept_jobs += 1
+                continue
+
+            if worktree_only and not cur.get("managedWorktree"):
+                kept_jobs += 1
+                if targeted_mode:
+                    skipped_jobs.append({"jobId": job_id, "reason": "not_managed_worktree"})
+                continue
+
+            if cur.get("managedWorktree"):
+                wt_dir = cur.get("workDir")
+                wt_repo = cur.get("repoRoot")
+                wt_common = cur.get("repoCommonDir")
+                wt_repo_str = wt_repo if isinstance(wt_repo, str) else ""
+                wt_common_str = wt_common if isinstance(wt_common, str) and wt_common else None
+                if not (isinstance(wt_dir, str) and wt_dir and (wt_repo_str or wt_common_str)):
+                    reason = "invalid_worktree_metadata"
+                    preserved_worktrees.append(
+                        {
+                            "jobId": job_id,
+                            "workDir": str(wt_dir or ""),
+                            "reason": reason,
+                        }
+                    )
+                    skipped_jobs.append({"jobId": job_id, "reason": reason})
                     kept_jobs += 1
                     continue
 
-                if cur.get("managedWorktree"):
-                    wt_dir = cur.get("workDir")
-                    wt_repo = cur.get("repoRoot")
-                    if not (
-                        isinstance(wt_dir, str)
-                        and wt_dir
-                        and isinstance(wt_repo, str)
-                        and wt_repo
-                    ):
-                        reason = "invalid_worktree_metadata"
-                        preserved_worktrees.append(
-                            {
-                                "jobId": job_id,
-                                "workDir": str(wt_dir or ""),
-                                "reason": reason,
-                            }
-                        )
-                        skipped_jobs.append({"jobId": job_id, "reason": reason})
+                already_cleaned = bool(
+                    isinstance(cur.get("worktreeCleanedAt"), str)
+                    and cur["worktreeCleanedAt"].strip()
+                    and _is_managed_worktree_already_absent(
+                        wt_repo_str, wt_common_str, delegations_dir, job_id, wt_dir
+                    )
+                )
+                if already_cleaned:
+                    if worktree_only:
                         kept_jobs += 1
+                        if targeted_mode:
+                            skipped_jobs.append(
+                                {"jobId": job_id, "reason": "worktree_already_cleaned"}
+                            )
                         continue
+                    removed_jobs.append(job_id)
+                    continue
 
+                ok_wt, reason = app_server_backend.inspect_managed_worktree_for_cleanup(
+                    wt_repo_str,
+                    delegations_dir,
+                    job_id,
+                    wt_dir,
+                    force=force_worktree,
+                    repo_common_dir=wt_common_str,
+                )
+                if not ok_wt:
+                    if force_worktree and _is_managed_worktree_already_absent(
+                        wt_repo_str, wt_common_str, delegations_dir, job_id, wt_dir
+                    ):
+                        if worktree_only:
+                            kept_jobs += 1
+                            skipped_jobs.append(
+                                {"jobId": job_id, "reason": "worktree_already_missing"}
+                            )
+                            continue
+                        removed_jobs.append(job_id)
+                        continue
+                    preserved_worktrees.append(
+                        {
+                            "jobId": job_id,
+                            "workDir": str(wt_dir),
+                            "reason": reason,
+                        }
+                    )
+                    skipped_jobs.append({"jobId": job_id, "reason": reason})
+                    kept_jobs += 1
+                    continue
+                removed_worktrees.append(str(Path(wt_dir).resolve()))
+
+            if worktree_only:
+                kept_jobs += 1
+            else:
+                removed_jobs.append(job_id)
+            continue
+
+        # Real (non-dry-run) cleanup path
+        raw_pre = read_json_file(entry)
+        if raw_pre is None:
+            if targeted_mode:
+                not_found_jobs.append(job_id)
+            continue
+        # Never reconcile/clean an active manifest that has no recorded PIDs at all
+        if raw_pre.get("state") in ACTIVE_STATES and not _has_any_recorded_pid(raw_pre):
+            kept_jobs += 1
+            _record_blocked_job(raw_pre, job_id, "job_active")
+            continue
+
+        m = reconcile_manifest_liveness(delegations_dir, job_id)
+        if m is None:
+            if targeted_mode:
+                not_found_jobs.append(job_id)
+            continue
+        if m.get("state") in ACTIVE_STATES:
+            kept_jobs += 1
+            _record_blocked_job(m, job_id, "job_active")
+            continue
+        observed_round = m.get("round")
+        observed_run_id = m.get("runId")
+
+        # Hold external per-job flock BEFORE re-reading manifest & checking eligibility
+        with file_flock(manifest_lock_path_for(delegations_dir, job_id)):
+            cur = read_json_file(entry)
+            if cur is None:
+                continue
+            if cur.get("state") not in TERMINAL_STATES:
+                kept_jobs += 1
+                _record_blocked_job(cur, job_id, "job_active")
+                continue
+            if cur.get("round") != observed_round or cur.get("runId") != observed_run_id:
+                kept_jobs += 1
+                _record_blocked_job(cur, job_id, "job_changed_concurrently")
+                continue
+            if _is_manifest_process_alive(cur):
+                kept_jobs += 1
+                _record_blocked_job(cur, job_id, "process_alive")
+                continue
+            is_unix_cur = _is_unix_app_server(cur.get("backend"), cur.get("appServerUrl"))
+            if (
+                is_unix_cur
+                and (
+                    cur.get("remoteTurnConfirmedTerminal") is False
+                    or bool(cur.get("remoteTurnSubmitUncertain"))
+                    or _has_pending_stop(cur)
+                )
+                and _is_unix_turn_still_active_or_unknown(
+                    cur.get("appServerUrl"),
+                    cur.get("childThreadId"),
+                    _current_run_turn_id(cur),
+                    pre_submit_turn_ids=cur.get("preSubmitTurnIds"),
+                    submit_uncertain=(
+                        bool(cur.get("remoteTurnSubmitUncertain"))
+                        and _current_run_turn_id(cur) is None
+                    ),
+                )
+            ):
+                kept_jobs += 1
+                _record_blocked_job(
+                    cur,
+                    job_id,
+                    "remote_turn_not_confirmed_stopped",
+                    always_report=True,
+                )
+                continue
+
+            now = now_utc()
+            ref_dt = parse_iso(cur.get("endedAt")) or parse_iso(cur.get("lastEventAt"))
+            if ref_dt is None:
+                try:
+                    ref_dt = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
+                except OSError:
+                    ref_dt = now
+            age_sec = (now - ref_dt).total_seconds()
+            if (not targeted_mode) and age_sec < max_age_sec:
+                kept_jobs += 1
+                continue
+
+            if worktree_only and not cur.get("managedWorktree"):
+                kept_jobs += 1
+                if targeted_mode:
+                    skipped_jobs.append({"jobId": job_id, "reason": "not_managed_worktree"})
+                continue
+
+            if cur.get("managedWorktree"):
+                wt_dir = cur.get("workDir")
+                wt_repo = cur.get("repoRoot")
+                wt_common = cur.get("repoCommonDir")
+                wt_repo_str = wt_repo if isinstance(wt_repo, str) else ""
+                wt_common_str = wt_common if isinstance(wt_common, str) and wt_common else None
+                if not (isinstance(wt_dir, str) and wt_dir and (wt_repo_str or wt_common_str)):
+                    reason = "invalid_worktree_metadata"
+                    preserved_worktrees.append(
+                        {
+                            "jobId": job_id,
+                            "workDir": str(wt_dir or ""),
+                            "reason": reason,
+                        }
+                    )
+                    skipped_jobs.append({"jobId": job_id, "reason": reason})
+                    kept_jobs += 1
+                    continue
+
+                already_cleaned = bool(
+                    isinstance(cur.get("worktreeCleanedAt"), str)
+                    and cur["worktreeCleanedAt"].strip()
+                    and _is_managed_worktree_already_absent(
+                        wt_repo_str, wt_common_str, delegations_dir, job_id, wt_dir
+                    )
+                )
+                if already_cleaned:
+                    if worktree_only:
+                        kept_jobs += 1
+                        if targeted_mode:
+                            skipped_jobs.append(
+                                {"jobId": job_id, "reason": "worktree_already_cleaned"}
+                            )
+                        continue
+                else:
+                    prune_target = app_server_backend.resolve_worktree_prune_target(
+                        wt_repo_str, wt_dir, repo_common_dir=wt_common_str
+                    )
                     ok_wt, reason = app_server_backend.remove_managed_worktree(
-                        wt_repo,
+                        wt_repo_str,
                         delegations_dir,
                         job_id,
                         wt_dir,
-                        force=False,
+                        force=force_worktree,
+                        repo_common_dir=wt_common_str,
                     )
                     if not ok_wt:
-                        # PRESERVE BOTH worktree directory AND job manifest/job_dir!
+                        if force_worktree and _is_managed_worktree_already_absent(
+                            wt_repo_str, wt_common_str, delegations_dir, job_id, wt_dir
+                        ):
+                            if worktree_only:
+                                if not cur.get("worktreeCleanedAt"):
+                                    cur["worktreeCleanedAt"] = now_iso()
+                                    atomic_write_json(entry, cur)
+                                kept_jobs += 1
+                                skipped_jobs.append(
+                                    {"jobId": job_id, "reason": "worktree_already_missing"}
+                                )
+                                continue
+                        else:
+                            # PRESERVE BOTH worktree directory AND job manifest/job_dir!
+                            preserved_worktrees.append(
+                                {
+                                    "jobId": job_id,
+                                    "workDir": str(wt_dir),
+                                    "reason": reason,
+                                }
+                            )
+                            skipped_jobs.append({"jobId": job_id, "reason": reason})
+                            kept_jobs += 1
+                            continue
+                    else:
+                        removed_worktrees.append(str(Path(wt_dir).resolve()))
+                        if force_worktree and prune_target is not None:
+                            repos_to_prune.add((str(prune_target[0]), prune_target[1]))
+
+                if worktree_only:
+                    cur["worktreeCleanedAt"] = now_iso()
+                    atomic_write_json(entry, cur)
+                    kept_jobs += 1
+                    continue
+
+            if cur.get("controlSocketPath") and cur.get("controlSocketStat"):
+                _try_unlink_control_socket(
+                    delegations_dir,
+                    job_id,
+                    str(cur["controlSocketPath"]),
+                    cur["controlSocketStat"],
+                    run_id=cur.get("runId"),
+                )
+
+            removed_jobs.append(job_id)
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+            jdir = job_dir_for(delegations_dir, job_id)
+            if jdir.is_dir():
+                shutil.rmtree(str(jdir), ignore_errors=True)
+
+    # Full-cleanup orphan worktree discovery (and removal under --force-worktree)
+    if (not targeted_mode) and delegations_dir.is_dir():
+        worktrees_root = delegations_dir / "worktrees"
+        if (
+            worktrees_root.exists()
+            and not os.path.islink(app_server_backend._strip_trailing_sep(worktrees_root))
+            and worktrees_root.is_dir()
+        ):
+            known_manifest_ids: Set[str] = set()
+            known_manifest_workdirs: Set[str] = set()
+            for mf in delegations_dir.glob("*.json"):
+                known_manifest_ids.add(mf.stem)
+                md = read_json_file(mf)
+                if isinstance(md, dict):
+                    wd = md.get("workDir")
+                    if isinstance(wd, str) and wd.strip():
+                        try:
+                            known_manifest_workdirs.add(str(Path(wd).resolve()))
+                        except OSError:
+                            pass
+
+            active_lock_job_ids: Set[str] = set()
+            locks_dir_scan = delegations_dir / "locks"
+            if locks_dir_scan.is_dir():
+                for lf in locks_dir_scan.glob("*.lock"):
+                    ldata = read_json_file(lf) or {}
+                    ljid = ldata.get("jobId")
+                    if isinstance(ljid, str) and ljid and _is_lock_holder_alive(delegations_dir, ldata):
+                        active_lock_job_ids.add(ljid)
+
+            for wt_entry in sorted(worktrees_root.iterdir()):
+                wt_name = wt_entry.name
+                try:
+                    validate_job_id(wt_name)
+                except ValueError:
+                    continue
+                if wt_name in known_manifest_ids or wt_name in active_lock_job_ids:
+                    continue
+                if os.path.islink(app_server_backend._strip_trailing_sep(wt_entry)):
+                    if dry_run or force_worktree:
                         preserved_worktrees.append(
                             {
-                                "jobId": job_id,
-                                "workDir": str(wt_dir),
-                                "reason": reason,
+                                "jobId": wt_name,
+                                "workDir": str(wt_entry),
+                                "reason": "symlink_rejected",
                             }
                         )
-                        skipped_jobs.append({"jobId": job_id, "reason": reason})
-                        kept_jobs += 1
-                        continue
-                    removed_worktrees.append(str(Path(wt_dir).resolve()))
+                    continue
+                if not wt_entry.is_dir():
+                    continue
+                wt_resolved = wt_entry.resolve()
+                if str(wt_resolved) in known_manifest_workdirs:
+                    continue
 
-                if cur.get("controlSocketPath") and cur.get("controlSocketStat"):
-                    _try_unlink_control_socket(
-                        delegations_dir,
-                        job_id,
-                        str(cur["controlSocketPath"]),
-                        cur["controlSocketStat"],
-                        run_id=cur.get("runId"),
+                if dry_run:
+                    dot_kind, _gd, _cd = app_server_backend._discover_worktree_dotgit_info(
+                        wt_resolved
                     )
+                    if dot_kind == "symlink":
+                        preserved_worktrees.append(
+                            {
+                                "jobId": wt_name,
+                                "workDir": str(wt_resolved),
+                                "reason": "symlink_rejected",
+                            }
+                        )
+                        continue
+                    if dot_kind == "standalone_repo":
+                        preserved_worktrees.append(
+                            {
+                                "jobId": wt_name,
+                                "workDir": str(wt_resolved),
+                                "reason": "standalone_repo_rejected",
+                            }
+                        )
+                        continue
+                    orphan_worktrees.append(str(wt_resolved))
+                    if force_worktree:
+                        removed_worktrees.append(str(wt_resolved))
+                elif force_worktree:
+                    with file_flock(manifest_lock_path_for(delegations_dir, wt_name)):
+                        if manifest_path_for(delegations_dir, wt_name).exists():
+                            continue
+                        if not wt_entry.exists() and not os.path.islink(
+                            app_server_backend._strip_trailing_sep(wt_entry)
+                        ):
+                            continue
+                        ok_o, reason_o, common_o = (
+                            app_server_backend.remove_orphan_worktree_dir(
+                                delegations_dir, wt_name
+                            )
+                        )
+                        if ok_o:
+                            orphan_worktrees.append(str(wt_resolved))
+                            removed_worktrees.append(str(wt_resolved))
+                            if common_o is not None:
+                                repos_to_prune.add((str(common_o), True))
+                        else:
+                            preserved_worktrees.append(
+                                {
+                                    "jobId": wt_name,
+                                    "workDir": str(wt_resolved),
+                                    "reason": reason_o,
+                                }
+                            )
+                            skipped_jobs.append({"jobId": wt_name, "reason": reason_o})
 
-                removed_jobs.append(job_id)
-                try:
-                    entry.unlink()
-                except OSError:
-                    pass
-                jdir = job_dir_for(delegations_dir, job_id)
-                if jdir.is_dir():
-                    shutil.rmtree(str(jdir), ignore_errors=True)
+    if (not dry_run) and force_worktree and repos_to_prune:
+        for repo_target_str, is_git_dir_flag in sorted(repos_to_prune):
+            app_server_backend.prune_repo_worktrees(
+                repo_target_str, is_git_dir=is_git_dir_flag
+            )
 
+    if (not targeted_mode) and (not worktree_only) and delegations_dir.is_dir():
         locks_dir = delegations_dir / "locks"
         if locks_dir.is_dir():
             for lock_file in sorted(locks_dir.glob("*.lock")):
@@ -7849,8 +8262,13 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             "ok": True,
             "dryRun": dry_run,
             "maxAgeHours": max_age_hours,
+            "worktreeOnly": worktree_only,
+            "forceWorktree": force_worktree,
+            "targetJobs": target_jobs,
+            "notFoundJobs": not_found_jobs,
             "removedJobs": removed_jobs,
             "removedWorktrees": removed_worktrees,
+            "orphanWorktrees": orphan_worktrees,
             "preservedWorktrees": preserved_worktrees,
             "skipped": skipped_jobs,
             "removedLocks": removed_locks,
@@ -7960,9 +8378,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_start.add_argument(
         "--mode",
-        choices=("yolo", "workspace"),
+        choices=SUPPORTED_MODES,
         default="yolo",
-        help="yolo (--dangerously-bypass-approvals-and-sandbox, default) or workspace (workspace-write)",
+        help=(
+            "yolo (--dangerously-bypass-approvals-and-sandbox, default), "
+            "workspace (workspace-write), or readonly (read-only sandbox, skips repo single-writer lock)"
+        ),
     )
     p_start.add_argument(
         "--worktree",
@@ -8155,13 +8576,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_takeover.set_defaults(func=cmd_takeover)
 
     p_cleanup = sub.add_parser(
-        "cleanup", help="Prune old finished job manifests, artifacts, and stale locks"
+        "cleanup", help="Prune old finished job manifests, artifacts, worktrees, and stale locks"
     )
     p_cleanup.add_argument(
         "--max-age-hours",
         type=float,
         default=24.0,
-        help="Remove finished jobs older than N hours (default: 24)",
+        help="Remove finished jobs older than N hours (default: 24; bypassed when --job is set)",
+    )
+    p_cleanup.add_argument(
+        "--job",
+        action="append",
+        default=None,
+        metavar="JOB_ID",
+        help="Target specific finished job ID(s) immediately, bypassing --max-age-hours (repeatable)",
+    )
+    p_cleanup.add_argument(
+        "--worktree-only",
+        action="store_true",
+        help="Remove only managed worktree(s) and prune Git worktree metadata while keeping manifests, logs, and repeatedFileEdits history",
+    )
+    p_cleanup.add_argument(
+        "--force-worktree",
+        action="store_true",
+        help="Allow removal of dirty/detached-unreferenced managed worktrees (and orphan worktree dirs on full cleanup); never touches active jobs",
     )
     p_cleanup.add_argument(
         "--dry-run", action="store_true", help="Report what would be removed without deleting"

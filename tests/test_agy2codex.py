@@ -708,6 +708,24 @@ class TestCommandBuildersAndLineage(unittest.TestCase):
         self.assertIn('service_tier="default"', tier_cmd)
         self.assertLess(tier_cmd.index('service_tier="default"'), tier_cmd.index("-i"))
 
+        ro_cmd = dc.build_codex_exec_cmd(
+            codex_bin="/usr/local/bin/codex",
+            work_dir="/tmp/repo",
+            mode="readonly",
+            schema_path=Path("/tmp/schema.json"),
+            result_path=Path("/tmp/res.json"),
+            cli_model="gpt-6.3-astra",
+            cli_effort="high",
+            worktree=False,
+            is_git_repo=True,
+            images=[],
+        )
+        self.assertIn("--sandbox", ro_cmd)
+        self.assertIn("read-only", ro_cmd)
+        self.assertIn('approval_policy="never"', ro_cmd)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", ro_cmd)
+        self.assertNotIn("--worktree", ro_cmd)
+
     def test_build_resume_cmd_workspace_uses_config_sandbox(self) -> None:
         cmd = dc.build_codex_resume_cmd(
             codex_bin="/usr/local/bin/codex",
@@ -727,6 +745,24 @@ class TestCommandBuildersAndLineage(unittest.TestCase):
         self.assertIn('service_tier="priority"', cmd)
         self.assertNotIn("--sandbox", cmd)
         self.assertEqual(cmd[-2:], ["01999-tid", "-"])
+
+        ro_resume_cmd = dc.build_codex_resume_cmd(
+            codex_bin="/usr/local/bin/codex",
+            thread_id="01999-tid",
+            mode="readonly",
+            schema_path=Path("/tmp/schema.json"),
+            result_path=Path("/tmp/res.json"),
+            cli_model=None,
+            cli_effort="high",
+            is_git_repo=True,
+            images=[],
+        )
+        self.assertEqual(ro_resume_cmd[:3], ["/usr/local/bin/codex", "exec", "resume"])
+        self.assertIn('approval_policy="never"', ro_resume_cmd)
+        self.assertIn('sandbox_mode="read-only"', ro_resume_cmd)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", ro_resume_cmd)
+        self.assertNotIn("--sandbox", ro_resume_cmd)
+        self.assertEqual(ro_resume_cmd[-2:], ["01999-tid", "-"])
 
     def test_parent_lineage_env_and_fallback(self) -> None:
         with mock.patch.dict(
@@ -9056,6 +9092,8 @@ class TestRepeatedFileEditsTelemetry(unittest.TestCase):
         return m
 
     def test_spans_worktrees_skips_readonly_and_handles_interleaved_tracks(self) -> None:
+        self.assertEqual(dc.DEFAULT_REPEATED_FILE_EDITS_THRESHOLD, 3)
+
         m1 = self._write_job(
             "cdx-20261217-010000-000001",
             parent_id="worker-a",
@@ -9081,7 +9119,7 @@ class TestRepeatedFileEditsTelemetry(unittest.TestCase):
         self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m_rev))
 
         # Second modifying job from a different Swarm worker inside a linked Git worktree
-        # using an absolute path inside the worktree
+        # using an absolute path inside the worktree: below default threshold=3!
         m2 = self._write_job(
             "cdx-20261217-011100-000003",
             parent_id="worker-b",
@@ -9092,19 +9130,23 @@ class TestRepeatedFileEditsTelemetry(unittest.TestCase):
             started_at="2026-12-17T01:11:00.000Z",
             ended_at="2026-12-17T01:15:00.000Z",
         )
-        rep2 = dc.compute_repeated_file_edits(self.delegations, m2)
-        self.assertIsNotNone(rep2)
-        assert rep2 is not None
-        self.assertEqual(rep2["threshold"], 2)
-        self.assertEqual(rep2["scope"], "root_session_repo")
-        self.assertEqual(len(rep2["files"]), 1)
-        self.assertEqual(rep2["files"][0]["path"], "src/alpha.py")
-        self.assertEqual(rep2["files"][0]["consecutiveJobs"], 2)
-        self.assertEqual(rep2["files"][0]["recentJobs"], 2)
-        self.assertEqual(
-            rep2["files"][0]["jobIds"],
-            ["cdx-20261217-010000-000001", "cdx-20261217-011100-000003"],
-        )
+        self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m2))
+
+        # Explicit env threshold=2 still surfaces count=2
+        with mock.patch.dict(os.environ, {"AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD": "2"}):
+            rep2 = dc.compute_repeated_file_edits(self.delegations, m2)
+            self.assertIsNotNone(rep2)
+            assert rep2 is not None
+            self.assertEqual(rep2["threshold"], 2)
+            self.assertEqual(rep2["scope"], "root_session_repo")
+            self.assertEqual(len(rep2["files"]), 1)
+            self.assertEqual(rep2["files"][0]["path"], "src/alpha.py")
+            self.assertEqual(rep2["files"][0]["consecutiveJobs"], 2)
+            self.assertEqual(rep2["files"][0]["recentJobs"], 2)
+            self.assertEqual(
+                rep2["files"][0]["jobIds"],
+                ["cdx-20261217-010000-000001", "cdx-20261217-011100-000003"],
+            )
 
         # Interleaved parallel track modifying an unrelated file src/beta.py
         m3 = self._write_job(
@@ -9118,7 +9160,7 @@ class TestRepeatedFileEditsTelemetry(unittest.TestCase):
         )
         self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m3))
 
-        # Another edit to src/alpha.py after the interleaved parallel track
+        # Third edit to src/alpha.py after the interleaved parallel track triggers default threshold=3!
         m4 = self._write_job(
             "cdx-20261217-011900-000005",
             parent_id="worker-b",
@@ -9132,6 +9174,7 @@ class TestRepeatedFileEditsTelemetry(unittest.TestCase):
         rep4 = dc.compute_repeated_file_edits(self.delegations, m4)
         self.assertIsNotNone(rep4)
         assert rep4 is not None
+        self.assertEqual(rep4["threshold"], 3)
         self.assertEqual(rep4["files"][0]["path"], "src/alpha.py")
         self.assertEqual(rep4["files"][0]["recentJobs"], 3)
         self.assertEqual(rep4["files"][0]["consecutiveJobs"], 1)
@@ -9198,19 +9241,42 @@ class TestRepeatedFileEditsTelemetry(unittest.TestCase):
             started_at="2026-12-17T02:06:00.000Z",
             ended_at="2026-12-17T02:07:00.000Z",
         )
-        rep = dc.compute_repeated_file_edits(self.delegations, m2)
+        # Count=2 is below default threshold=3
+        self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m2))
+
+        m3 = self._write_job(
+            "cdx-20261217-020800-000006",
+            parent_id="sess-a",
+            root_id="sess-a",
+            repo_root=self.worktree,
+            work_dir=self.worktree,
+            changed_files=["src/alpha.py"],
+            started_at="2026-12-17T02:08:00.000Z",
+            ended_at="2026-12-17T02:09:00.000Z",
+        )
+        rep = dc.compute_repeated_file_edits(self.delegations, m3)
         self.assertIsNotNone(rep)
         assert rep is not None
+        self.assertEqual(rep["threshold"], 3)
         self.assertEqual(
             rep["files"][0]["jobIds"],
-            ["cdx-20261217-020000-000001", "cdx-20261217-020600-000005"],
+            [
+                "cdx-20261217-020000-000001",
+                "cdx-20261217-020600-000005",
+                "cdx-20261217-020800-000006",
+            ],
         )
 
-        # Threshold env override: 3 suppresses count=2; 0 disables completely
-        with mock.patch.dict(os.environ, {"AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD": "3"}):
-            self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m2))
+        # Threshold env override: 4 suppresses count=3; 2 lowers to 2; 0 disables completely
+        with mock.patch.dict(os.environ, {"AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD": "4"}):
+            self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m3))
+        with mock.patch.dict(os.environ, {"AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD": "2"}):
+            rep_env2 = dc.compute_repeated_file_edits(self.delegations, m2)
+            self.assertIsNotNone(rep_env2)
+            assert rep_env2 is not None
+            self.assertEqual(rep_env2["threshold"], 2)
         with mock.patch.dict(os.environ, {"AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD": "0"}):
-            self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m2))
+            self.assertIsNone(dc.compute_repeated_file_edits(self.delegations, m3))
 
     def test_cmd_wait_and_cmd_status_surface_repeated_file_edits(self) -> None:
         self._write_job(
@@ -9235,24 +9301,880 @@ class TestRepeatedFileEditsTelemetry(unittest.TestCase):
             ended_at="2026-12-17T03:03:00.000Z",
         )
 
+        # At 2 edits (below default threshold=3): repeatedFileEdits is None and stderr is empty
+        with mock.patch.dict(os.environ, {"AGY2CODEX_DIR": str(self.delegations)}):
+            buf_wait2 = io.StringIO()
+            err_wait2 = io.StringIO()
+            with contextlib.redirect_stdout(buf_wait2), contextlib.redirect_stderr(err_wait2):
+                rc_w2 = dc.main(["wait", "cdx-20261217-030200-000002", "--timeout", "5"])
+            self.assertEqual(rc_w2, 0)
+            w2_out = json.loads(buf_wait2.getvalue())
+            self.assertIsNone(w2_out.get("repeatedFileEdits"))
+            self.assertEqual(err_wait2.getvalue().strip(), "")
+
+        # Third edit triggers default threshold=3 and emits single-line notice to stderr ONLY
+        self._write_job(
+            "cdx-20261217-030400-000003",
+            parent_id="sess-cli",
+            root_id="sess-cli",
+            repo_root=self.worktree,
+            work_dir=self.worktree,
+            changed_files=["src/alpha.py"],
+            legacy_result_files=["src/alpha.py"],
+            started_at="2026-12-17T03:04:00.000Z",
+            ended_at="2026-12-17T03:05:00.000Z",
+        )
+
         with mock.patch.dict(os.environ, {"AGY2CODEX_DIR": str(self.delegations)}):
             buf_status = io.StringIO()
             with contextlib.redirect_stdout(buf_status):
-                rc_st = dc.main(["status", "cdx-20261217-030200-000002"])
+                rc_st = dc.main(["status", "cdx-20261217-030400-000003"])
             self.assertEqual(rc_st, 0)
             st_out = json.loads(buf_status.getvalue())
             self.assertIsNotNone(st_out.get("repeatedFileEdits"))
+            self.assertEqual(st_out["repeatedFileEdits"]["threshold"], 3)
             self.assertEqual(st_out["repeatedFileEdits"]["files"][0]["path"], "src/alpha.py")
-            self.assertEqual(st_out["repeatedFileEdits"]["files"][0]["consecutiveJobs"], 2)
+            self.assertEqual(st_out["repeatedFileEdits"]["files"][0]["consecutiveJobs"], 3)
 
             buf_wait = io.StringIO()
-            with contextlib.redirect_stdout(buf_wait):
-                rc_w = dc.main(["wait", "cdx-20261217-030200-000002", "--timeout", "5"])
+            err_wait = io.StringIO()
+            with contextlib.redirect_stdout(buf_wait), contextlib.redirect_stderr(err_wait):
+                rc_w = dc.main(["wait", "cdx-20261217-030400-000003", "--timeout", "5"])
             self.assertEqual(rc_w, 0)
+            # stdout MUST remain a single pure JSON object
             w_out = json.loads(buf_wait.getvalue())
             self.assertIsNotNone(w_out.get("repeatedFileEdits"))
+            self.assertEqual(w_out["repeatedFileEdits"]["threshold"], 3)
             self.assertEqual(w_out["repeatedFileEdits"]["files"][0]["path"], "src/alpha.py")
-            self.assertEqual(w_out["repeatedFileEdits"]["files"][0]["consecutiveJobs"], 2)
+            self.assertEqual(w_out["repeatedFileEdits"]["files"][0]["consecutiveJobs"], 3)
+            stderr_lines = [ln for ln in err_wait.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(stderr_lines), 1)
+            self.assertEqual(
+                stderr_lines[0],
+                "[agy2codex] repeatedFileEdits: 1 file(s) modified across >=3 recent jobs (top: src/alpha.py recent=3 consecutive=3)",
+            )
+
+
+class TestReadonlyModeAndCleanupCLI(unittest.TestCase):
+    """End-to-end CLI tests for --mode readonly and targeted/worktree-only/force cleanup."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.delegations = self.root / "delegations"
+        self.codex_home = self.root / ".codex"
+        self.codex_home.mkdir()
+        (self.codex_home / "config.toml").write_text(
+            'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "low"\n', encoding="utf-8"
+        )
+        (self.codex_home / "models_cache.json").write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "gpt-6.3-astra",
+                            "display_name": "GPT-6.3-Astra",
+                            "visibility": "list",
+                            "priority": 1,
+                            "default_reasoning_level": "low",
+                            "supported_reasoning_levels": [
+                                {"effort": "low"},
+                                {"effort": "high"},
+                            ],
+                        },
+                        {
+                            "slug": "gpt-6.2-sol",
+                            "display_name": "GPT-6.2-Sol",
+                            "visibility": "list",
+                            "priority": 2,
+                            "default_reasoning_level": "low",
+                            "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.repo = _make_git_repo(self.root / "repo")
+        self.mock_codex = _write_executable(self.root / "dual-mock-codex", DUAL_MOCK_CODEX_SCRIPT)
+        self.rpc_log = self.root / "rpc.jsonl"
+        self.base_env = os.environ.copy()
+        for k in list(self.base_env.keys()):
+            if k.startswith("AGY2CODEX_") or k.startswith("DELEGATE_CODEX_"):
+                self.base_env.pop(k, None)
+        self.base_env.update(
+            {
+                "CODEX_BIN": str(self.mock_codex),
+                "CODEX_HOME": str(self.codex_home),
+                "AGY2CODEX_DIR": str(self.delegations),
+                "MOCK_RPC_LOG": str(self.rpc_log),
+                "ANTIGRAVITY_CONVERSATION_ID": "agy-conv-ro",
+                "ANTIGRAVITY_ROOT_CONVERSATION_ID": "agy-root-ro",
+            }
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_cli(
+        self, *args: str, env_override: Optional[dict] = None
+    ) -> Tuple[int, dict]:
+        env = dict(self.base_env)
+        if env_override:
+            env.update(env_override)
+        proc = subprocess.run(
+            [sys.executable, str(SRC_DIR / "agy2codex.py"), *args],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        data = json.loads(proc.stdout) if proc.stdout.strip() else {}
+        return proc.returncode, data
+
+    def _read_rpcs(self) -> list:
+        if not self.rpc_log.is_file():
+            return []
+        return [
+            json.loads(ln)
+            for ln in self.rpc_log.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+
+    def test_readonly_concurrent_lock_free_and_writer_lock_isolation(self) -> None:
+        # 1. Start a live writer job holding the repo single-writer lock on self.repo
+        rc_w, writer = self._run_cli(
+            "start",
+            "--repo",
+            str(self.repo),
+            "--backend",
+            "app-server",
+            "--mode",
+            "yolo",
+            "--prompt",
+            "MODE:WAIT_INTERRUPT writer holding repo lock",
+            "--start-wait",
+            "5",
+        )
+        self.assertEqual(rc_w, 0, writer)
+        writer_id = writer["jobId"]
+        lock_path, _ = dc.repo_lock_paths(self.delegations, str(self.repo))
+        self.assertTrue(lock_path.is_file())
+        writer_lock_before = dc.read_json_file(lock_path)
+        assert writer_lock_before is not None
+        self.assertEqual(writer_lock_before["jobId"], writer_id)
+
+        try:
+            # Verify another writer IS still blocked by repo_locked
+            rc_w2, blocked_w2 = self._run_cli(
+                "start",
+                "--repo",
+                str(self.repo),
+                "--backend",
+                "app-server",
+                "--mode",
+                "workspace",
+                "--prompt",
+                "second writer should fail",
+            )
+            self.assertEqual(rc_w2, 2, blocked_w2)
+            self.assertEqual(blocked_w2["error"], "repo_locked")
+            self.assertEqual(blocked_w2["blockingJobId"], writer_id)
+
+            # 2. Start TWO concurrent --mode readonly jobs on the SAME checkout (no --worktree!)
+            rc_r1, ro1 = self._run_cli(
+                "start",
+                "--repo",
+                str(self.repo),
+                "--backend",
+                "app-server",
+                "--mode",
+                "readonly",
+                "--prompt",
+                "MODE:WAIT_INTERRUPT readonly audit 1",
+                "--start-wait",
+                "5",
+            )
+            self.assertEqual(rc_r1, 0, ro1)
+            self.assertEqual(ro1["mode"], "readonly")
+            self.assertFalse(ro1["isWorktree"])
+            ro1_id = ro1["jobId"]
+
+            rc_r2, ro2 = self._run_cli(
+                "start",
+                "--repo",
+                str(self.repo),
+                "--backend",
+                "app-server",
+                "--mode",
+                "readonly",
+                "--prompt",
+                "readonly audit 2 quick",
+                "--start-wait",
+                "5",
+            )
+            self.assertEqual(rc_r2, 0, ro2)
+            self.assertEqual(ro2["mode"], "readonly")
+            ro2_id = ro2["jobId"]
+
+            # Wait for ro2 to finish while ro1 and writer are STILL running
+            rc_wait2, wait2 = self._run_cli("wait", ro2_id, "--timeout", "15")
+            self.assertEqual(rc_wait2, 0, wait2)
+            self.assertEqual(wait2["state"], "done")
+            self.assertEqual(wait2["manifest"]["mode"], "readonly")
+
+            # Verify writer's lock was NEVER touched or released by ro2's start/finalize
+            lock_after_ro2 = dc.read_json_file(lock_path)
+            assert lock_after_ro2 is not None
+            self.assertEqual(lock_after_ro2["jobId"], writer_id)
+            self.assertEqual(lock_after_ro2["runId"], writer_lock_before["runId"])
+
+            # Verify v2 protocol fields sent for readonly
+            rpcs = self._read_rpcs()
+            ro_thread_starts = [
+                r
+                for r in rpcs
+                if r.get("method") == "thread/start"
+                and r.get("params", {}).get("sandbox") == "read-only"
+            ]
+            ro_turn_starts = [
+                r
+                for r in rpcs
+                if r.get("method") == "turn/start"
+                and r.get("params", {}).get("sandboxPolicy") == {"type": "readOnly"}
+            ]
+            self.assertGreaterEqual(len(ro_thread_starts), 2)
+            self.assertGreaterEqual(len(ro_turn_starts), 2)
+            for req in ro_thread_starts + ro_turn_starts:
+                self.assertEqual(req["params"]["approvalPolicy"], "never")
+
+            # 3. Resume ro2 -> preserves mode='readonly' & runs lock-free while writer holds lock!
+            rc_res2, res2 = self._run_cli(
+                "resume",
+                ro2_id,
+                "--message",
+                "follow-up readonly check",
+                "--start-wait",
+                "5",
+            )
+            self.assertEqual(rc_res2, 0, res2)
+            self.assertEqual(res2["mode"], "readonly")
+            self.assertEqual(res2["round"], 2)
+            rc_w2_r2, wait2_r2 = self._run_cli("wait", ro2_id, "--timeout", "15")
+            self.assertEqual(rc_w2_r2, 0, wait2_r2)
+            self.assertEqual(wait2_r2["state"], "done")
+            self.assertEqual(wait2_r2["manifest"]["mode"], "readonly")
+
+            # Verify thread/resume also received sandbox="read-only"
+            ro_resumes = [
+                r
+                for r in self._read_rpcs()
+                if r.get("method") == "thread/resume"
+                and r.get("params", {}).get("sandbox") == "read-only"
+            ]
+            self.assertGreaterEqual(len(ro_resumes), 1)
+
+            # 4. Cancel ro1 while writer STILL holds repo lock -> writer lock MUST remain untouched!
+            rc_c1, c1 = self._run_cli("cancel", ro1_id)
+            self.assertEqual(rc_c1, 0, c1)
+            self.assertEqual(c1["state"], "cancelled")
+            lock_after_cancel = dc.read_json_file(lock_path)
+            assert lock_after_cancel is not None
+            self.assertEqual(lock_after_cancel["jobId"], writer_id)
+
+            # 5. Takeover on another active readonly job -> writer lock MUST remain untouched!
+            rc_r3, ro3 = self._run_cli(
+                "start",
+                "--repo",
+                str(self.repo),
+                "--backend",
+                "app-server",
+                "--mode",
+                "readonly",
+                "--prompt",
+                "MODE:WAIT_INTERRUPT readonly takeover test",
+                "--start-wait",
+                "5",
+            )
+            self.assertEqual(rc_r3, 0, ro3)
+            rc_tk3, tk3 = self._run_cli("takeover", ro3["jobId"])
+            self.assertEqual(rc_tk3, 0, tk3)
+            self.assertEqual(tk3["state"], "human_takeover")
+            lock_after_takeover = dc.read_json_file(lock_path)
+            assert lock_after_takeover is not None
+            self.assertEqual(lock_after_takeover["jobId"], writer_id)
+
+            # 6. Crashed readonly job reconciled via reconcile_manifest_liveness MUST NOT touch writer lock!
+            crashed_ro = "cdx-20261220-090000-rodead"
+            dc.atomic_write_json(
+                dc.manifest_path_for(self.delegations, crashed_ro),
+                {
+                    "schemaVersion": 1,
+                    "backend": "app-server",
+                    "jobId": crashed_ro,
+                    "repoRoot": str(self.repo),
+                    "workDir": str(self.repo),
+                    "isWorktree": False,
+                    "mode": "readonly",
+                    "round": 1,
+                    "runId": "r1-rodead",
+                    "state": "running",
+                    "supervisorPid": 99999997,
+                    "childPid": 99999998,
+                    "startedAt": dc.now_iso(),
+                    "lastEventAt": dc.now_iso(),
+                },
+            )
+            with mock.patch.object(
+                dc, "release_repo_lock", wraps=dc.release_repo_lock
+            ) as spy_release:
+                reconciled = dc.reconcile_manifest_liveness(self.delegations, crashed_ro)
+                self.assertIsNotNone(reconciled)
+                assert reconciled is not None
+                self.assertEqual(reconciled["state"], "failed")
+                spy_release.assert_not_called()
+            self.assertEqual(dc.read_json_file(lock_path)["jobId"], writer_id)
+
+            # 7. --mode readonly on --backend exec also runs lock-free & preserves mode on resume!
+            rc_ex, ex1 = self._run_cli(
+                "start",
+                "--repo",
+                str(self.repo),
+                "--backend",
+                "exec",
+                "--mode",
+                "readonly",
+                "--prompt",
+                "exec readonly check",
+                "--start-wait",
+                "5",
+            )
+            self.assertEqual(rc_ex, 0, ex1)
+            self.assertEqual(ex1["mode"], "readonly")
+            rc_exw, exw = self._run_cli("wait", ex1["jobId"], "--timeout", "15")
+            self.assertEqual(rc_exw, 0, exw)
+            self.assertEqual(exw["state"], "done")
+            cmd1 = dc.read_json_file(
+                dc.job_dir_for(self.delegations, ex1["jobId"]) / "round-1-cmd.json"
+            )
+            assert cmd1 is not None
+            self.assertIn("--sandbox", cmd1["argv"])
+            self.assertIn("read-only", cmd1["argv"])
+            self.assertIn('approval_policy="never"', cmd1["argv"])
+
+            rc_exr, exr = self._run_cli(
+                "resume", ex1["jobId"], "--message", "exec readonly round 2", "--start-wait", "5"
+            )
+            self.assertEqual(rc_exr, 0, exr)
+            self.assertEqual(exr["mode"], "readonly")
+            rc_exw2, exw2 = self._run_cli("wait", ex1["jobId"], "--timeout", "15")
+            self.assertEqual(rc_exw2, 0, exw2)
+            cmd2 = dc.read_json_file(
+                dc.job_dir_for(self.delegations, ex1["jobId"]) / "round-2-cmd.json"
+            )
+            assert cmd2 is not None
+            self.assertIn('sandbox_mode="read-only"', cmd2["argv"])
+            self.assertEqual(dc.read_json_file(lock_path)["jobId"], writer_id)
+        finally:
+            self._run_cli("cancel", writer_id)
+
+    def _write_managed_wt_manifest(
+        self,
+        job_id: str,
+        wt_path: Path,
+        *,
+        repo_root: Optional[Path] = None,
+        repo_common_dir: Optional[str] = "__AUTO__",
+        state: str = "done",
+        supervisor_pid: Optional[int] = None,
+        supervisor_start: Optional[str] = None,
+        child_pid: Optional[int] = None,
+        child_start: Optional[str] = None,
+        changed_files: Optional[List[str]] = None,
+        ended_at: Optional[str] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Path:
+        rroot = repo_root if repo_root is not None else self.repo
+        jdir = dc.job_dir_for(self.delegations, job_id)
+        jdir.mkdir(parents=True, exist_ok=True)
+        rpath = jdir / "round-1-result.json"
+        res_payload = {
+            "status": "done",
+            "summary": "ok",
+            "files_changed": changed_files or [],
+            "verification": [],
+            "question_for_parent": None,
+            "options": [],
+            "blocker_reason": None,
+        }
+        dc.atomic_write_json(rpath, res_payload)
+        dc.atomic_write_json(jdir / "result.json", res_payload)
+        ts = ended_at or dc.now_iso()
+        manifest: Dict[str, Any] = {
+            "schemaVersion": 1,
+            "harness": "agy2codex",
+            "backend": "app-server",
+            "jobId": job_id,
+            "parentConversationId": "sess-clean",
+            "rootConversationId": "sess-clean",
+            "repoRoot": str(rroot),
+            "workDir": str(wt_path),
+            "isWorktree": True,
+            "managedWorktree": True,
+            "round": 1,
+            "runId": f"r1-{job_id[-6:]}",
+            "committedResultRunId": f"r1-{job_id[-6:]}" if state == "done" else None,
+            "state": state,
+            "supervisorPid": supervisor_pid,
+            "supervisorPidStartTime": supervisor_start,
+            "childPid": child_pid,
+            "childPidStartTime": child_start,
+            "changedFiles": changed_files or [],
+            "startedAt": ts,
+            "endedAt": ts if state in dc.TERMINAL_STATES else None,
+            "lastEventAt": ts,
+            "jobDir": str(jdir),
+            "resultPath": str(rpath),
+        }
+        if repo_common_dir == "__AUTO__":
+            manifest["repoCommonDir"] = dc.detect_git_common_dir(str(wt_path), str(rroot))
+        elif repo_common_dir is not None:
+            manifest["repoCommonDir"] = repo_common_dir
+        else:
+            manifest["repoCommonDir"] = None
+        if extra:
+            manifest.update(extra)
+        mpath = dc.manifest_path_for(self.delegations, job_id)
+        dc.atomic_write_json(mpath, manifest)
+        return mpath
+
+    def test_cleanup_job_worktree_only_force_and_preserves_repeated_file_edits(self) -> None:
+        self.delegations.mkdir(parents=True, exist_ok=True)
+        # Create 3 finished jobs modifying the same file so repeatedFileEdits triggers (>=3)
+        jid1 = "cdx-20261220-080001-wt0001"
+        jid2 = "cdx-20261220-080002-wt0002"
+        jid3 = "cdx-20261220-080003-wt0003"
+        wt1 = dc.app_server_backend.create_managed_worktree(self.repo, self.delegations, jid1)
+        wt2 = dc.app_server_backend.create_managed_worktree(self.repo, self.delegations, jid2)
+        wt3 = dc.app_server_backend.create_managed_worktree(self.repo, self.delegations, jid3)
+
+        # Make wt1 dirty with untracked .build cache AND an unreferenced detached commit!
+        (wt1 / "feature.txt").write_text("merged already\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt1), "add", "feature.txt"], check=True)
+        subprocess.run(["git", "-C", str(wt1), "commit", "-qm", "detached work"], check=True)
+        build_cache = wt1 / ".build" / "debug"
+        build_cache.mkdir(parents=True)
+        (build_cache / "blob.o").write_text("cache\n", encoding="utf-8")
+
+        m1_path = self._write_managed_wt_manifest(
+            jid1, wt1, changed_files=["src/core.py"], ended_at="2026-12-20T08:00:01.000Z"
+        )
+        self._write_managed_wt_manifest(
+            jid2, wt2, changed_files=["src/core.py"], ended_at="2026-12-20T08:00:02.000Z"
+        )
+        self._write_managed_wt_manifest(
+            jid3, wt3, changed_files=["src/core.py"], ended_at="2026-12-20T08:00:03.000Z"
+        )
+
+        # 1. Invalid --job rejected cleanly
+        rc_bad, bad = self._run_cli("cleanup", "--job", "../escape")
+        self.assertEqual(rc_bad, 1)
+        self.assertEqual(bad["error"], "invalid_job_id")
+
+        # 2. Targeted --job without --force-worktree refuses dirty worktree (backwards-compatible safety)
+        rc_nf, out_nf = self._run_cli(
+            "cleanup", "--job", jid1, "--job", "cdx-does-not-exist", "--worktree-only"
+        )
+        self.assertEqual(rc_nf, 0, out_nf)
+        self.assertEqual(out_nf["notFoundJobs"], ["cdx-does-not-exist"])
+        self.assertEqual(out_nf["removedWorktrees"], [])
+        self.assertTrue(
+            any(p["jobId"] == jid1 and p["reason"] == "dirty_worktree" for p in out_nf["preservedWorktrees"]),
+            out_nf,
+        )
+        self.assertTrue(wt1.is_dir())
+        self.assertIsNone(dc.read_json_file(m1_path).get("worktreeCleanedAt"))
+
+        # 3. --dry-run with --job --worktree-only --force-worktree is strictly read-only
+        m1_bytes_before = m1_path.read_bytes()
+        rc_dry, out_dry = self._run_cli(
+            "cleanup",
+            "--job",
+            jid1,
+            "--worktree-only",
+            "--force-worktree",
+            "--dry-run",
+        )
+        self.assertEqual(rc_dry, 0, out_dry)
+        self.assertTrue(out_dry["dryRun"])
+        self.assertTrue(out_dry["worktreeOnly"])
+        self.assertTrue(out_dry["forceWorktree"])
+        self.assertIn(str(wt1.resolve()), out_dry["removedWorktrees"])
+        self.assertEqual(out_dry["removedJobs"], [])
+        self.assertTrue(wt1.is_dir())
+        self.assertEqual(m1_path.read_bytes(), m1_bytes_before)
+
+        # 4. Real run: bypasses default --max-age-hours=24, removes ONLY wt1, preserves manifest/logs/repeatedFileEdits!
+        rc_clean, out_clean = self._run_cli(
+            "cleanup",
+            "--job",
+            jid1,
+            "--worktree-only",
+            "--force-worktree",
+        )
+        self.assertEqual(rc_clean, 0, out_clean)
+        self.assertIn(str(wt1.resolve()), out_clean["removedWorktrees"])
+        self.assertEqual(out_clean["removedJobs"], [])
+        self.assertFalse(wt1.exists())
+        self.assertTrue(wt2.is_dir())  # untouched sibling
+        self.assertTrue(m1_path.is_file())
+        self.assertTrue((dc.job_dir_for(self.delegations, jid1) / "result.json").is_file())
+
+        m1_after = dc.read_json_file(m1_path)
+        assert m1_after is not None
+        self.assertIsNotNone(dc.parse_iso(m1_after.get("worktreeCleanedAt")))
+
+        # Git worktree list no longer contains wt1
+        reg_after, _ = dc.app_server_backend._list_registered_worktrees(
+            self.repo.resolve(), timeout=10.0
+        )
+        assert reg_after is not None
+        self.assertNotIn(wt1.resolve(), reg_after)
+
+        # repeatedFileEdits telemetry across jid1, jid2, jid3 STILL works after wt1 cleanup!
+        rc_st3, st3 = self._run_cli("status", jid3)
+        self.assertEqual(rc_st3, 0, st3)
+        self.assertIsNotNone(st3.get("repeatedFileEdits"))
+        self.assertEqual(st3["repeatedFileEdits"]["files"][0]["consecutiveJobs"], 3)
+
+        # Running --worktree-only again on jid1 reports worktree_already_cleaned cleanly
+        rc_again, out_again = self._run_cli(
+            "cleanup", "--job", jid1, "--worktree-only", "--force-worktree"
+        )
+        self.assertEqual(rc_again, 0, out_again)
+        self.assertEqual(out_again["removedWorktrees"], [])
+        self.assertTrue(
+            any(s["jobId"] == jid1 and s["reason"] == "worktree_already_cleaned" for s in out_again["skipped"]),
+            out_again,
+        )
+
+        # Later full cleanup (--max-age-hours 0) cleanly prunes jid1's manifest whose worktree was already cleaned!
+        rc_full, out_full = self._run_cli("cleanup", "--job", jid1)
+        self.assertEqual(rc_full, 0, out_full)
+        self.assertIn(jid1, out_full["removedJobs"])
+        self.assertFalse(m1_path.exists())
+
+    def test_cleanup_safety_invariants_refuse_active_live_pid_and_unconfirmed_remote(self) -> None:
+        self.delegations.mkdir(parents=True, exist_ok=True)
+        my_pid = os.getpid()
+        my_start = dc._get_pid_start_time(my_pid)
+
+        # (a) Active running job with live PID
+        jid_live = "cdx-20261220-081001-act001"
+        wt_live = dc.app_server_backend.create_managed_worktree(
+            self.repo, self.delegations, jid_live
+        )
+        self._write_managed_wt_manifest(
+            jid_live,
+            wt_live,
+            state="running",
+            supervisor_pid=my_pid,
+            supervisor_start=my_start,
+        )
+
+        # (b) Active running job with no PIDs recorded
+        jid_nopid = "cdx-20261220-081002-act002"
+        wt_nopid = dc.app_server_backend.create_managed_worktree(
+            self.repo, self.delegations, jid_nopid
+        )
+        self._write_managed_wt_manifest(jid_nopid, wt_nopid, state="running")
+
+        # (c) Terminal state but childPid is STILL alive!
+        jid_term_live = "cdx-20261220-081003-act003"
+        wt_term_live = dc.app_server_backend.create_managed_worktree(
+            self.repo, self.delegations, jid_term_live
+        )
+        self._write_managed_wt_manifest(
+            jid_term_live,
+            wt_term_live,
+            state="cancelled",
+            child_pid=my_pid,
+            child_start=my_start,
+        )
+
+        # (d) Remote unix:// app-server job with unconfirmed stop (unreachable socket -> active/unknown)
+        jid_remote = "cdx-20261220-081004-act004"
+        wt_remote = dc.app_server_backend.create_managed_worktree(
+            self.repo, self.delegations, jid_remote
+        )
+        self._write_managed_wt_manifest(
+            jid_remote,
+            wt_remote,
+            state="cancelled",
+            extra={
+                "appServerUrl": f"unix://{self.root / 'nonexistent-daemon.sock'}",
+                "childThreadId": "thr_remote_unconfirmed",
+                "remoteTurnConfirmedTerminal": False,
+                "stopPending": True,
+                "stopPendingRunId": f"r1-{jid_remote[-6:]}",
+            },
+        )
+
+        # Try BOTH dry-run and real cleanup with --job + --worktree-only + --force-worktree
+        for extra_flags in (["--dry-run"], []):
+            rc, out = self._run_cli(
+                "cleanup",
+                "--job",
+                jid_live,
+                "--job",
+                jid_nopid,
+                "--job",
+                jid_term_live,
+                "--job",
+                jid_remote,
+                "--worktree-only",
+                "--force-worktree",
+                *extra_flags,
+            )
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out["removedWorktrees"], [])
+            self.assertEqual(out["removedJobs"], [])
+            self.assertEqual(out["keptJobs"], 4)
+            # Every single worktree MUST still exist untouched!
+            for wt in (wt_live, wt_nopid, wt_term_live, wt_remote):
+                self.assertTrue(wt.is_dir(), f"Protected worktree was deleted: {wt}")
+
+    def test_cleanup_deleted_repo_root_legacy_dotgit_deleted_parent_and_orphans(self) -> None:
+        self.delegations.mkdir(parents=True, exist_ok=True)
+        old_ts = "2026-12-16T00:00:00.000Z"
+
+        # 1. Deleted Swarm repoRoot + legacy missing repoCommonDir (<workDir>/.git fallback)
+        swarm_wt = self.root / "swarm-tmp-wt"
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "add", "--detach", str(swarm_wt), "HEAD"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        jid_legacy = "cdx-20261217-010000-leg001"
+        wt_legacy = dc.app_server_backend.create_managed_worktree(
+            swarm_wt, self.delegations, jid_legacy
+        )
+        (wt_legacy / "dirty.txt").write_text("merged\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "remove", "--force", str(swarm_wt)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self._write_managed_wt_manifest(
+            jid_legacy,
+            wt_legacy,
+            repo_root=swarm_wt,
+            repo_common_dir=None,  # legacy manifest without repoCommonDir!
+            ended_at=old_ts,
+        )
+
+        # 2. Deleted parent nested .git repo
+        nested_repo = _make_git_repo(self.repo / "nested-sub")
+        jid_nested = "cdx-20261217-010001-nst001"
+        wt_nested = dc.app_server_backend.create_managed_worktree(
+            nested_repo, self.delegations, jid_nested
+        )
+        shutil.rmtree(str(nested_repo / ".git"))
+        self._write_managed_wt_manifest(
+            jid_nested,
+            wt_nested,
+            repo_root=nested_repo,
+            repo_common_dir=str(nested_repo / ".git"),
+            ended_at=old_ts,
+        )
+
+        # 3. Orphan worktree directory (no manifest) + symlink orphan (must be rejected)
+        orphan_id = "cdx-20261217-010002-orp001"
+        wt_orphan = dc.app_server_backend.create_managed_worktree(
+            self.repo, self.delegations, orphan_id
+        )
+        (wt_orphan / "build_junk.bin").write_text("junk\n", encoding="utf-8")
+
+        safe_target = self.root / "outside-target"
+        safe_target.mkdir()
+        (safe_target / "precious.txt").write_text("keep\n", encoding="utf-8")
+        sym_orphan = self.delegations.resolve() / "worktrees" / "cdx-20261217-010003-sym001"
+        sym_orphan.symlink_to(safe_target)
+
+        # Default cleanup (no --force-worktree): backwards-compatible non-destructive!
+        rc_def, out_def = self._run_cli("cleanup", "--max-age-hours", "0")
+        self.assertEqual(rc_def, 0, out_def)
+        self.assertTrue(wt_legacy.is_dir())
+        self.assertTrue(wt_nested.is_dir())
+        self.assertTrue(wt_orphan.is_dir())
+
+        # Dry-run full cleanup reports orphanWorktrees read-only without deleting anything
+        rc_dry, out_dry = self._run_cli("cleanup", "--worktree-only", "--force-worktree", "--dry-run")
+        self.assertEqual(rc_dry, 0, out_dry)
+        self.assertIn(str(wt_orphan.resolve()), out_dry["orphanWorktrees"])
+        self.assertIn(str(wt_legacy.resolve()), out_dry["removedWorktrees"])
+        self.assertIn(str(wt_nested.resolve()), out_dry["removedWorktrees"])
+        self.assertTrue(wt_orphan.is_dir())
+        self.assertTrue(wt_legacy.is_dir())
+        self.assertTrue(wt_nested.is_dir())
+
+        # Real full cleanup with --worktree-only --force-worktree cleans all 3 safely!
+        rc_real, out_real = self._run_cli("cleanup", "--worktree-only", "--force-worktree")
+        self.assertEqual(rc_real, 0, out_real)
+        self.assertFalse(wt_legacy.exists())
+        self.assertFalse(wt_nested.exists())
+        self.assertFalse(wt_orphan.exists())
+        self.assertIn(str(wt_orphan.resolve()), out_real["orphanWorktrees"])
+        # Manifests preserved with worktreeCleanedAt stamped!
+        self.assertIsNotNone(
+            dc.read_json_file(dc.manifest_path_for(self.delegations, jid_legacy)).get("worktreeCleanedAt")
+        )
+        self.assertIsNotNone(
+            dc.read_json_file(dc.manifest_path_for(self.delegations, jid_nested)).get("worktreeCleanedAt")
+        )
+        # Symlink target untouched!
+        self.assertTrue((safe_target / "precious.txt").is_file())
+        # Main repo git worktree list is completely tidy!
+        reg_final, _ = dc.app_server_backend._list_registered_worktrees(
+            self.repo.resolve(), timeout=10.0
+        )
+        assert reg_final is not None
+        self.assertNotIn(wt_legacy.resolve(), reg_final)
+        self.assertNotIn(wt_orphan.resolve(), reg_final)
+
+    def test_p0_1_non_force_worktree_only_preserves_sibling_missing_unreferenced_head(self) -> None:
+        self.delegations.mkdir(parents=True, exist_ok=True)
+        old_ts = "2026-12-16T00:00:00.000Z"
+
+        # Job A: missing-on-disk worktree whose detached HEAD commit is unreferenced
+        jid_a = "cdx-20261216-010001-p01a00"
+        wt_a = dc.app_server_backend.create_managed_worktree(self.repo, self.delegations, jid_a)
+        (wt_a / "precious_a.txt").write_text("must survive gc\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt_a), "add", "precious_a.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(wt_a), "commit", "-qm", "unreferenced detached commit A"],
+            check=True,
+        )
+        shutil.rmtree(str(wt_a))
+        self.assertFalse(wt_a.exists())
+        self._write_managed_wt_manifest(jid_a, wt_a, ended_at=old_ts)
+
+        # Job B & Job C: clean finished worktrees on the same repo
+        jid_b = "cdx-20261216-010002-p01b00"
+        wt_b = dc.app_server_backend.create_managed_worktree(self.repo, self.delegations, jid_b)
+        self._write_managed_wt_manifest(jid_b, wt_b, ended_at=old_ts)
+
+        jid_c = "cdx-20261216-010003-p01c00"
+        wt_c = dc.app_server_backend.create_managed_worktree(self.repo, self.delegations, jid_c)
+        self._write_managed_wt_manifest(jid_c, wt_c, ended_at=old_ts)
+
+        # 1. Non-forceful untargeted cleanup --worktree-only --max-age-hours 0
+        rc1, out1 = self._run_cli("cleanup", "--worktree-only", "--max-age-hours", "0")
+        self.assertEqual(rc1, 0, out1)
+        self.assertIn(str(wt_b.resolve()), out1["removedWorktrees"])
+        self.assertIn(str(wt_c.resolve()), out1["removedWorktrees"])
+        self.assertFalse(wt_b.exists())
+        self.assertFalse(wt_c.exists())
+        self.assertTrue(
+            any(
+                p["jobId"] == jid_a and p["reason"] == "unreferenced_detached_commits"
+                for p in out1["preservedWorktrees"]
+            ),
+            out1,
+        )
+        # Job A's git registration & .git/worktrees/<jobA>/HEAD ref MUST survive!
+        reg_after1, _ = dc.app_server_backend._list_registered_worktrees(
+            self.repo.resolve(), timeout=10.0
+        )
+        assert reg_after1 is not None
+        self.assertIn(wt_a.resolve(), reg_after1)
+        self.assertNotIn(wt_b.resolve(), reg_after1)
+        self.assertNotIn(wt_c.resolve(), reg_after1)
+        self.assertTrue((self.repo / ".git" / "worktrees" / jid_a / "HEAD").is_file())
+
+        # 2. Targeted non-forceful cleanup --job <jobD> --worktree-only ALSO preserves Job A's ref
+        jid_d = "cdx-20261216-010004-p01d00"
+        wt_d = dc.app_server_backend.create_managed_worktree(self.repo, self.delegations, jid_d)
+        self._write_managed_wt_manifest(jid_d, wt_d)
+        rc2, out2 = self._run_cli("cleanup", "--job", jid_d, "--worktree-only")
+        self.assertEqual(rc2, 0, out2)
+        self.assertIn(str(wt_d.resolve()), out2["removedWorktrees"])
+        reg_after2, _ = dc.app_server_backend._list_registered_worktrees(
+            self.repo.resolve(), timeout=10.0
+        )
+        assert reg_after2 is not None
+        self.assertIn(wt_a.resolve(), reg_after2)
+        self.assertNotIn(wt_d.resolve(), reg_after2)
+        self.assertTrue((self.repo / ".git" / "worktrees" / jid_a / "HEAD").is_file())
+
+    def test_p0_3_concurrent_orphan_cleanup_waits_for_start_manifest_lock(self) -> None:
+        self.delegations.mkdir(parents=True, exist_ok=True)
+        real_create = dc.app_server_backend.create_managed_worktree
+        wt_created = threading.Event()
+        cleanup_started = threading.Event()
+        cleanup_result: Dict[str, Any] = {}
+        created_wt_holder: List[Path] = []
+
+        def _slow_create(*args: Any, **kwargs: Any) -> Path:
+            wt = real_create(*args, **kwargs)
+            created_wt_holder.append(wt)
+            wt_created.set()
+            # Give the concurrent orphan cleanup process time to enter its flock wait
+            cleanup_started.wait(timeout=5.0)
+            time.sleep(0.4)
+            return wt
+
+        def _run_concurrent_cleanup() -> None:
+            wt_created.wait(timeout=10.0)
+            cleanup_started.set()
+            rc_c, out_c = self._run_cli("cleanup", "--worktree-only", "--force-worktree")
+            cleanup_result["rc"] = rc_c
+            cleanup_result["out"] = out_c
+
+        t_clean = threading.Thread(target=_run_concurrent_cleanup, daemon=True)
+        t_clean.start()
+
+        start_emitted: List[dict] = []
+        args_start = dc.build_parser().parse_args(
+            [
+                "start",
+                "--repo",
+                str(self.repo),
+                "--backend",
+                "app-server",
+                "--worktree",
+                "--prompt",
+                "quick worktree job during concurrent orphan cleanup",
+                "--start-wait",
+                "5",
+            ]
+        )
+        with (
+            mock.patch.dict(os.environ, self.base_env, clear=False),
+            mock.patch.object(
+                dc.app_server_backend, "create_managed_worktree", side_effect=_slow_create
+            ),
+            mock.patch.object(dc, "_emit_json", side_effect=start_emitted.append),
+        ):
+            rc_start = dc.cmd_start(args_start)
+
+        t_clean.join(timeout=15.0)
+        self.assertFalse(t_clean.is_alive())
+        self.assertEqual(rc_start, 0, start_emitted)
+        self.assertEqual(cleanup_result.get("rc"), 0, cleanup_result)
+        self.assertEqual(cleanup_result["out"]["orphanWorktrees"], [])
+        self.assertEqual(cleanup_result["out"]["removedWorktrees"], [])
+        self.assertEqual(len(created_wt_holder), 1)
+        self.assertTrue(created_wt_holder[0].is_dir())
+
+        job_id = start_emitted[-1]["jobId"]
+        rc_wait, waited = self._run_cli("wait", job_id, "--timeout", "15")
+        self.assertEqual(rc_wait, 0, waited)
+        self.assertEqual(waited["state"], "done")
+        self.assertTrue(created_wt_holder[0].is_dir())
 
 
 if __name__ == "__main__":

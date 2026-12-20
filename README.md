@@ -38,11 +38,11 @@ Wiring up a 10-line bash wrapper for a one-off task is easy. Running **multiple 
 
 | Problem / 场景痛点 | Raw `codex cli` / `app-server` / 直接调用 | With `agy2codex` / 使用 `agy2codex` |
 | --- | --- | --- |
-| **Concurrent coding / 多路并发防撞** | Multiple agents overwrite each other in the same checkout; manual worktree cleanup risks deleting uncommitted work. | Fenced per-repo single-writer lock + managed `--worktree` isolation with **non-forceful cleanup** (preserves dirty files & unreferenced commits). |
+| **Concurrent coding & read-only reviews / 多路并发防撞与无锁只读审查** | Multiple agents overwrite each other in the same checkout; concurrent reviews still block on write locks; manual worktree cleanup risks deleting uncommitted work. | Lock-free **`--mode readonly`** for concurrent sharded reviews on the main checkout (zero `--worktree` overhead); fenced per-repo single-writer lock + managed `--worktree` isolation with **non-forceful** default `cleanup` and explicit post-merge `cleanup --job <id> --worktree-only --force-worktree`. |
 | **Headless deadlocks & mid-run drift / 后台死锁与中途纠偏** | Unhandled bidirectional approval / user-input requests hang headless runs; fixing drift means killing the process and losing context. | Detached `app-server` supervisor auto-handles server requests, enforces 4-status handoffs back to parent `agy`, and supports live **`steer`** mid-turn. |
 | **Human takeover race / 人工接管抢仓** | Killing a running Codex process looks like a failure and wakes parent retry loops to overwrite your repo while you intervene. | Atomic **`takeover`**: fences `human_takeover` on disk first, sends `turn/interrupt`, verifies child stop before releasing lock, then hands off to `codex resume`. |
 | **Config traps, secrets & lock conflicts / 配置防呆、脱敏与容错** | Inherits `service_tier = "priority"` from `~/.codex/config.toml` silently; leaks host env tokens; fails abruptly on `-32600` writer-lock conflicts. | Fast mode **OFF by default** (`--fast` opt-in), strips `ANTIGRAVITY_*` secrets, bounded backoff retry + clear diagnostics on `thread/resume` writer-lock conflicts. |
-| **Black-box runs & patch loops / 黑盒执行与反复打补丁** | Outer agent only sees a stalled shell command; fresh jobs lose track of files thrashed across rounds. | Live `watch` / `--heartbeat`, **Delegation Manifest v1** (plugs straight into AGYMonitor), and cross-job/cross-worktree **`repeatedFileEdits`** telemetry. |
+| **Black-box runs & patch loops / 黑盒执行与反复打补丁** | Outer agent only sees a stalled shell command; fresh jobs lose track of files thrashed across rounds. | Live `watch` / `--heartbeat`, **Delegation Manifest v1** (plugs straight into AGYMonitor), and cross-job/cross-worktree **`repeatedFileEdits`** telemetry (JSON + single-line `stderr` notice on `wait`). |
 
 ---
 
@@ -53,9 +53,9 @@ Wiring up a 10-line bash wrapper for a one-off task is easy. Running **multiple 
 `agy2codex` 是在真实中大型工程里高强度跑了几十个长程任务、对照执行日志和 token 明细多轮迭代磨出来的，所有踩过的坑都沉淀进了默认策略与配套 Skill：
 
 - **Output quality first — never trade reasoning depth for speed / 质量永远优先，绝不靠降智提速**: Early speed experiments using `--effort medium` collapsed `gpt-6.3-astra` reasoning tokens by >20× and triggered multi-round rework. Defaults and `SKILL.md` now lock in `high` effort across coding, reviews, and `resume` follow-ups; speed comes strictly from parallelism and lossless tooling.
-- **Real parallelism over "fake parallel" Swarms / 治好「开了多 Agent 却还在排队」**: Auditing hundreds of active minutes showed real concurrency stalling at 1.0–1.6× due to linear plans and monolithic 40-minute reviews. `SKILL.md` codifies practical parallel DAG planning and sharded reviews (while respecting genuine sequential dependencies).
-- **Stop single-file patch-stacking loops / 治好单文件越修越乱**: Instead of hardcoding project logic into the CLI, `agy2codex` emits neutral cross-job/cross-worktree `repeatedFileEdits` facts while `SKILL.md` enforces a **2-round circuit breaker** and **counterexample + invariant fix specs** (never prescriptive micro-patches).
-- **Zero third-party dependencies & 154 automated tests / 零第三方依赖 + 154 个自动化单测**: Pure Python 3.9+ stdlib, never mutates `~/.codex/config.toml`, with unit and mock-process integration coverage across locking, crash recovery, worktree safety, and protocol edges.
+- **Real parallelism over "fake parallel" Swarms / 治好「开了多 Agent 却还在排队」**: Auditing hundreds of active minutes showed real concurrency stalling at 1.0–1.6× due to linear plans and monolithic 40-minute reviews. `SKILL.md` codifies practical parallel DAG planning, build/benchmark isolation under high concurrency, and sharded lock-free `--mode readonly` reviews (while respecting genuine sequential dependencies).
+- **Stop single-file patch-stacking loops / 治好单文件越修越乱**: Instead of hardcoding project logic into the CLI, `agy2codex` emits neutral cross-job/cross-worktree `repeatedFileEdits` facts (default threshold `3`, plus a single-line `stderr` notice on `wait`) while `SKILL.md` enforces mandatory Swarm pass-through, a **2-round circuit breaker** (no fresh-worker bypass), **P0-only gate remediation**, and **counterexample + invariant fix specs** (never prescriptive micro-patches).
+- **Zero third-party dependencies & 166 automated tests / 零第三方依赖 + 166 个自动化单测**: Pure Python 3.9+ stdlib, never mutates `~/.codex/config.toml`, with unit and mock-process integration coverage across locking, crash recovery, worktree safety, and protocol edges.
 
 ---
 
@@ -70,8 +70,8 @@ Wiring up a 10-line bash wrapper for a one-off task is easy. Running **multiple 
   - Default model: `gpt-6.3-astra` (with dynamic short aliases `sol`, `astra`, `terra`, `luna` from `~/.codex/models_cache.json`).
   - Optional default effort override via `AGY2CODEX_DEFAULT_EFFORT` (unset inherits `~/.codex/config.toml`).
   - **Fast mode OFF by default**: Explicitly passes `service_tier="default"` so a global `service_tier = "priority"` in `~/.codex/config.toml` never silently burns Fast quota; opt in explicitly via `--fast`.
-  - Default mode: `--mode yolo` (non-interactive without approval deadlocks; the only mode that auto-approves escalated requests on `app-server`), with optional `--mode workspace` (declines escalated permission/command/file approvals under `app-server`).
-- **Single-writer & Worktree safety / 单写者锁与 Worktree 隔离**: Per-repo flock (fenced by per-round `runId`) prevents concurrent edits to the same checkout; `--worktree` runs Codex in an isolated Git worktree on both backends (Codex CLI worktree on `exec`, managed detached Git worktree under `<delegations_dir>/worktrees/<jobId>` on `app-server`, preserved on `done` for parent inspection and removed **non-forcefully** on `cleanup` so dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests).
+  - Default mode: `--mode yolo` (non-interactive without approval deadlocks; the only mode that auto-approves escalated requests on `app-server`), with optional `--mode workspace` (declines escalated permission/command/file approvals under `app-server`) and **`--mode readonly`** (`read-only` sandbox, `approvalPolicy="never"`, declines escalated approvals, **skips the repo single-writer lock** on both `exec` and `app-server`, and is preserved across `resume` rounds).
+- **Single-writer, `--mode readonly`, & Worktree safety / 单写者锁、无锁只读审查与 Worktree 隔离**: Per-repo flock (fenced by per-round `runId`) prevents concurrent mutating edits to the same checkout; **`--mode readonly`** skips the repo single-writer lock on both backends so sharded read-only reviews/audits run concurrently on the main checkout with **zero `--worktree` overhead**; `--worktree` runs concurrent mutating Codex jobs in isolated Git worktrees on both backends (Codex CLI worktree on `exec`, managed detached Git worktree under `<delegations_dir>/worktrees/<jobId>` on `app-server`, preserved on `done` for parent inspection). Default `cleanup` removes expired worktrees **non-forcefully** (preserving dirty worktrees and detached-HEAD worktrees with unreferenced commits along with their manifests), while targeted `cleanup --job <jobId> --worktree-only` unregisters only the removed clean worktree(s) so preserved sibling refs stay intact, and adding `--force-worktree` immediately removes dirty/detached managed worktrees and runs repo-wide `git worktree prune` after merge/verification while keeping the manifest, logs, and `repeatedFileEdits` history intact (stamps `worktreeCleanedAt`; never touches active jobs).
 - **Chain-of-Command 4-status contract & strict finalization / 指挥链契约与严格终态发布**: Enforces `src/result.schema.json` (`done` / `need_parent_input` / `blocked` / `failed`), injects a quality-first worker contract via `developerInstructions` on `app-server` (and footers on `exec`: thorough context reading and edge-case verification, lossless `yield_time_ms` instead of tight `poll()` loops), reports `phase: "finalizing"` while draining/closing, and **never** publishes local execution result terminal states (`done` / `need_parent_input` / `blocked` / `failed`) before process exit.
 - **Race-safe `cancel` & `human_takeover` / 原子取消与人类接管**: External stop commands (`cancel` / `takeover`) write the protected state (`cancelled` / `human_takeover`) immediately under lock to fence against races, then stop the worker and verify `childStopped` before releasing the repo lock or launching `takeover --exec` (if stop is unconfirmed, the repo lock is kept and verification is required on retry), preventing parent retry loops from overwriting or resuming a human-owned session.
 - **Credential scrubbing / 凭证隔离**: Automatically reads `ANTIGRAVITY_CONVERSATION_ID` / `ANTIGRAVITY_ROOT_CONVERSATION_ID` for lineage, then strips `ANTIGRAVITY_CSRF_TOKEN` and related Antigravity control env vars from child Codex processes.
@@ -126,9 +126,10 @@ agy2codex start \
   --spec /path/to/spec.md \
   --title "Implement settings modal"
 
-# Wait for terminal state (prints manifest + parsed result + gitDiffStat JSON on stdout)
+# Wait for terminal state (prints manifest + parsed result + gitDiffStat + repeatedFileEdits JSON on stdout)
 # CLI default --timeout is 600; use --timeout 1800 for longer tasks.
 # Optional --heartbeat <sec> emits compact single-line progress to stderr ONLY (stdout remains strict JSON).
+# When repeatedFileEdits triggers (default threshold 3), wait also emits a single-line notice to stderr ONLY.
 agy2codex wait <jobId> --timeout 1800 --heartbeat 60
 ```
 
@@ -176,6 +177,13 @@ agy2codex start \
   --repo /path/to/repo \
   --prompt "Add unit tests for parser" \
   --mode workspace
+
+# Lock-free read-only review/audit (read-only sandbox, approvalPolicy="never", declines escalated approvals,
+# skips repo single-writer lock on both exec and app-server so sharded reviews run concurrently with zero --worktree overhead)
+agy2codex start \
+  --repo /path/to/repo \
+  --spec /path/to/review-spec.md \
+  --mode readonly
 ```
 
 > **Note on `app-server`-only flags & `--disable-plugin` scope / 关于 `app-server` 专用参数与插件禁用边界**：`--app-server-url`, `--disable-plugin`, and `--clear-disabled-plugins` are accepted only with `--backend app-server` (rejected under `--backend exec`), and blank/whitespace plugin IDs are rejected. Passing `--disable-plugin` or `--clear-disabled-plugins` forwards `disabledPluginIds` (`[]` to clear) and persists the disabled-plugin preference on the thread, **but per Codex `app-server` v2 schema (`ThreadResumeResponse`), the server may not currently filter all plugin capabilities based on this list alone — treat it as a persisted preference rather than a guaranteed hard capability isolation boundary**.
@@ -204,7 +212,7 @@ agy2codex resume <jobId> --spec /path/to/followup.md --message "Focus on the edg
 agy2codex wait <jobId> --timeout 1800
 ```
 
-`resume` automatically inherits the job's `backend` (`exec` or `app-server`), model/effort/tier, and `disabledPluginIds` unless explicitly overridden (under `app-server`, pass `--clear-disabled-plugins` to forward `disabledPluginIds: []` and clear inherited disabled-plugin preferences; transient thread writer-lock conflicts on `thread/resume` are retried briefly with bounded backoff before failing with a diagnostic message if an external Codex client still holds the lock).
+`resume` automatically inherits the job's `backend` (`exec` or `app-server`), `mode` (`yolo`, `workspace`, or `readonly`), model/effort/tier, and `disabledPluginIds` unless explicitly overridden (under `app-server`, pass `--clear-disabled-plugins` to forward `disabledPluginIds: []` and clear inherited disabled-plugin preferences; transient thread writer-lock conflicts on `thread/resume` are retried briefly with bounded backoff before failing with a diagnostic message if an external Codex client still holds the lock).
 
 ### 6. Monitor, cancel, takeover, & cleanup / 状态监控、取消、人类接管与清理
 
@@ -221,9 +229,16 @@ agy2codex takeover <jobId>
 agy2codex takeover <jobId> --exec
 
 # Prune finished manifests, job artifacts, stale locks, and expired app-server managed worktrees
-# (non-forceful: dirty worktrees and detached-HEAD worktrees with unreferenced commits
+# (default is non-forceful: dirty worktrees and detached-HEAD worktrees with unreferenced commits
 #  not reachable from any branch or tag are preserved along with their manifests)
 agy2codex cleanup --max-age-hours 24
+
+# Post-merge targeted worktree cleanup: remove ONLY managed worktree(s) immediately after merging/verifying
+# (--job is repeatable and bypasses --max-age-hours; --worktree-only keeps manifest/logs/repeatedFileEdits,
+#  stamps worktreeCleanedAt, and when non-forceful unregisters only removed worktrees so preserved sibling refs stay intact;
+#  --force-worktree removes dirty/detached worktrees and runs repo-wide git worktree prune; never touches active jobs)
+agy2codex cleanup --job <jobId> --worktree-only --force-worktree
+agy2codex cleanup --job <jobId> --worktree-only --force-worktree --dry-run
 ```
 
 ---
@@ -233,12 +248,13 @@ agy2codex cleanup --max-age-hours 24
 | Setting | Default | CLI Override | Environment Override (Legacy Fallback) |
 | --- | --- | --- | --- |
 | **Backend** | `app-server` | `--backend <app-server\|exec>`; `app-server`-only: `--app-server-url <stdio://\|unix://...>`, `--disable-plugin <pluginId>`, `--clear-disabled-plugins` | `AGY2CODEX_BACKEND` |
+| **Permission Mode** | `yolo` | `--mode <yolo\|workspace\|readonly>` (`readonly` skips repo lock; preserved on `resume`) | — |
 | **Model** | `gpt-6.3-astra` | `--model <slug\|alias\|config\|inherit>` | `AGY2CODEX_DEFAULT_MODEL` (`DELEGATE_CODEX_DEFAULT_MODEL`) |
 | **Reasoning Effort** | Inherit `~/.codex/config.toml` (clamped if unsupported) | `--effort <low\|medium\|high\|xhigh\|max\|ultra\|config\|inherit>` | `AGY2CODEX_DEFAULT_EFFORT` (`DELEGATE_CODEX_DEFAULT_EFFORT`) |
 | **Service Tier (Fast)** | `default` (**Fast OFF**) | `--fast`, `--no-fast`, `--service-tier <fast\|priority\|flex\|standard\|default\|off\|none\|config\|inherit>` | `AGY2CODEX_DEFAULT_SERVICE_TIER` (`DELEGATE_CODEX_DEFAULT_SERVICE_TIER`) |
 | **Delegations Store** | `~/.gemini/antigravity-cli/delegations/` | — | `AGY2CODEX_DIR` (`DELEGATE_CODEX_DIR`) |
 | **Unknown Model Guard** | Strict when `models_cache.json` exists | — | `AGY2CODEX_ALLOW_UNKNOWN_MODEL=1` (`DELEGATE_CODEX_ALLOW_UNKNOWN_MODEL=1`) |
-| **Repeated File Edit Telemetry** | Threshold `2` recent modifying jobs (`<= 0` disables) | — | `AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD` (`DELEGATE_CODEX_REPEATED_FILE_EDITS_THRESHOLD`) |
+| **Repeated File Edit Telemetry** | Threshold `3` recent modifying jobs (`<= 0` disables; `wait` also emits single-line `stderr` notice) | — | `AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD` (`DELEGATE_CODEX_REPEATED_FILE_EDITS_THRESHOLD`) |
 
 - **Quality-first effort & Fast guidance / 质量优先的推理深度与 Fast 建议**: Keep `high` effort as the baseline for all code implementation, UI/motion engineering, performance work, bug fixes, and `resume` follow-up rounds (never downgrade `high` to `medium` on follow-up fixes); reserve `--effort medium` strictly for pure read-only Q&A or doc/copy edits. Even if you enable `service_tier = "priority"` in `~/.codex/config.toml` for interactive use, automated delegations default to `service_tier="default"` unless you explicitly opt in with `--fast` (or `--service-tier config` / env override). Settings chosen on `start` are persisted and carried forward automatically on `resume`.
 
@@ -254,7 +270,7 @@ Human User <──> Parent AGY (Architect & Verifier) <──> agy2codex <──
 2. **Codex returns strict JSON** (`src/result.schema.json`) with one of four statuses: `done`, `need_parent_input`, `blocked`, or `failed`. Quality-first `developerInstructions` (on `app-server`) and prompt footers prioritize thorough reading and edge-case verification while keeping lossless tool latency (`yield_time_ms` instead of tight `poll()` loops).
 3. **Autonomous triage**: On `need_parent_input`, parent AGY resolves technical questions directly via `agy2codex resume` (or injects mid-flight guidance via `agy2codex steer` on `app-server`) and escalates to the user only for genuine product/UX trade-offs, irreversible out-of-spec actions, or when `round >= 3` without convergence.
 4. **Hard-stop on `human_takeover`**: If the user runs `agy2codex takeover <jobId>`, parent AGY immediately halts all edits and retries on that repository.
-5. **Mandatory verification**: Parent AGY audits `git diff <baseCommit>` in `manifest.workDir` and independently runs verification commands before reporting completion.
+5. **Mandatory verification & post-merge worktree cleanup**: Parent AGY audits `git diff <baseCommit>` in `manifest.workDir`, independently runs verification commands before reporting completion, and (for managed `--worktree` jobs) immediately runs `agy2codex cleanup --job <jobId> --worktree-only --force-worktree` once changes are merged and verified.
 
 ---
 
@@ -262,7 +278,7 @@ Human User <──> Parent AGY (Architect & Verifier) <──> agy2codex <──
 
 `agy2codex` writes atomic manifest files to `~/.gemini/antigravity-cli/delegations/<jobId>.json` conforming to **Open Delegation Manifest v1** (`"schemaVersion": 1`, `"harness": "agy2codex"`):
 
-- **100% v1 backwards-compatible**: `schemaVersion: 1` and the `state` enum (`starting`, `running`, `done`, `need_parent_input`, `blocked`, `failed`, `human_takeover`, `cancelled`) are unchanged. All new fields (`backend`, `activeTurnId`, `phase`, `runId`, `timings`, `disabledPluginIds`, `controlSocketPath`, `managedWorktree`, `repoCommonDir`, `changedFiles`) are strictly additive and optional. `wait` and `status` also report factual cross-job `repeatedFileEdits` telemetry (`null` when below threshold) scoped to the same root session and repository (spanning worktrees and skipping 0-file read-only jobs).
+- **100% v1 backwards-compatible**: `schemaVersion: 1` and the `state` enum (`starting`, `running`, `done`, `need_parent_input`, `blocked`, `failed`, `human_takeover`, `cancelled`) are unchanged. All new fields (`backend`, `appServerUrl`, `activeTurnId`, `phase`, `runId`, `timings`, `disabledPluginIds`, `controlSocketPath`, `managedWorktree`, `worktreeCleanedAt`, `repoCommonDir`, `changedFiles`) are strictly additive and optional (`cleanup --worktree-only` preserves the manifest and stamps `worktreeCleanedAt` so AGYMonitor retains full history). `wait` and `status` also report factual cross-job `repeatedFileEdits` telemetry (`null` when below default threshold `3`, overridable via `AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD`) scoped to the same root session and repository (spanning worktrees and skipping 0-file read-only jobs; `wait` also emits a single-line `stderr` notice when triggered).
 - **Strict local finalization vs. external stop semantics**: For local execution results (`done` / `need_parent_input` / `blocked` / `failed`), `phase: "finalizing"` indicates the turn result has been received while the supervisor drains/closes, and terminal state is never published before process exit. By contrast, external stop commands (`cancel` / `takeover`) write the protected state (`cancelled` / `human_takeover`) immediately to fence against races, then stop the worker and verify `childStopped` before releasing the repo lock or launching `takeover --exec` (if stop is unconfirmed, the repo lock is kept and verification is required on retry).
 - Links child Codex sessions (`CDX`) directly beneath their parent Antigravity conversation (`AGY`) in [AGYMonitor](https://github.com/kuen54/AGYMonitor).
 - Streams live progress (`lastTool`, `phase`, `lastEventAt`, `state`, `round`) and bubbles `need_parent_input` / `blocked` / `failed` attention states to the parent.
@@ -273,7 +289,8 @@ Human User <──> Parent AGY (Architect & Verifier) <──> agy2codex <──
 ## AGY Swarm Discipline / Swarm 协同规范
 
 When delegating from an Antigravity Swarm:
-- **Workspace isolation is mandatory**: Any Swarm Worker calling `agy2codex` must run in its own `workspace: "share"` (or `"branch"`), or pass `--worktree` to `agy2codex start`.
+- **Workspace isolation for writes; `--mode readonly` for reviews**: Any Swarm Worker delegating **mutating** work to `agy2codex` must run in its own `workspace: "share"` (or `"branch"`), or pass `--worktree` to `agy2codex start`. Pure read-only reviewers/auditors can run concurrently on the main checkout using `--mode readonly` with zero `--worktree` overhead.
+- **Mandatory `repeatedFileEdits` pass-through & no fresh-worker bypass**: Workers seeing non-null `repeatedFileEdits` must include it verbatim in their report to the Coordinator, and must never bypass the 2-round circuit breaker by spawning a fresh worker on the same file.
 - **Max delegation depth = 2**: Allow `Coordinator -> Codex` or `Coordinator -> Swarm Worker -> Codex`. Do not chain deeper (`Worker -> Sub-worker -> Codex`).
 - **No pass-through relays**: The agent invoking `agy2codex` must author the spec, triage `need_parent_input`, and verify `git diff` + tests itself.
 
