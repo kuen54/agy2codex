@@ -1384,6 +1384,11 @@ class TestPureHelpers(unittest.TestCase):
         self.assertEqual(ws["sandboxPolicy"]["type"], "workspaceWrite")
         self.assertEqual(ws["sandboxPolicy"]["writableRoots"], ["/tmp/repo"])
 
+        ro = asb.map_mode_to_policies("readonly", cwd="/tmp/repo")
+        self.assertEqual(ro["approvalPolicy"], "never")
+        self.assertEqual(ro["sandbox"], "read-only")
+        self.assertEqual(ro["sandboxPolicy"], {"type": "readOnly"})
+
         with self.assertRaises(ValueError):
             asb.map_mode_to_policies("invalid-mode")
 
@@ -2431,6 +2436,47 @@ class TestStdioAppServerIntegration(unittest.TestCase):
         self.assertTrue(res.result_written)
 
         recs = self._read_records()
+        replies = next(r for r in recs if r["kind"] == "server_request_replies")
+        self.assertEqual(replies["r1"]["result"], {"decision": "decline"})
+        self.assertEqual(replies["r2"]["result"], {"decision": "decline"})
+        self.assertIn("denied", replies["r3"]["result"]["decision"])
+        self.assertIn("denied", replies["r4"]["result"]["decision"])
+        self.assertIn("q1", replies["r5"]["result"]["answers"])
+        self.assertEqual(replies["r6"]["result"], {"action": "decline"})
+        self.assertEqual(replies["r7"]["error"]["code"], -32601)
+        self.assertEqual(
+            replies["r8"]["result"],
+            {"permissions": {}, "scope": "turn"},
+        )
+
+    def test_approvals_in_readonly_mode_decline_and_grant_empty_permissions(self) -> None:
+        cfg = asb.AppServerRoundConfig(
+            codex_bin=str(self.mock_bin),
+            job_id="cdx-appr-ro-01",
+            job_dir=self.job_dir,
+            round_num=1,
+            cwd=str(self.root),
+            prompt_text="Read-only audit that triggers approvals",
+            mode="readonly",
+            env=self._make_env("approvals_and_user_input"),
+        )
+        res = asb.run_app_server_round(cfg)
+        self.assertEqual(res.turn_status, "completed")
+        self.assertTrue(res.result_written)
+
+        recs = self._read_records()
+        thread_start_req = next(
+            r for r in recs if r.get("kind") == "rpc" and r.get("method") == "thread/start"
+        )
+        self.assertEqual(thread_start_req["params"]["sandbox"], "read-only")
+        self.assertEqual(thread_start_req["params"]["approvalPolicy"], "never")
+
+        turn_start_req = next(
+            r for r in recs if r.get("kind") == "rpc" and r.get("method") == "turn/start"
+        )
+        self.assertEqual(turn_start_req["params"]["sandboxPolicy"], {"type": "readOnly"})
+        self.assertEqual(turn_start_req["params"]["approvalPolicy"], "never")
+
         replies = next(r for r in recs if r["kind"] == "server_request_replies")
         self.assertEqual(replies["r1"]["result"], {"decision": "decline"})
         self.assertEqual(replies["r2"]["result"], {"decision": "decline"})
@@ -4564,6 +4610,270 @@ class TestManagedGitWorktree(unittest.TestCase):
         non_git.mkdir()
         with self.assertRaises(asb.WorktreeError):
             asb.create_managed_worktree(non_git, self.delegations_dir, "cdx-wt-fail")
+
+    def test_force_remove_falls_back_to_rmtree_and_prune_on_git_remove_failure(self) -> None:
+        wt_path = asb.create_managed_worktree(
+            self.repo, self.delegations_dir, "cdx-force-fallback"
+        )
+        # Simulate nested build cache with read-only files + nested .git dir
+        cache_dir = wt_path / ".build" / "checkouts" / "dep"
+        cache_dir.mkdir(parents=True)
+        (cache_dir / ".git").mkdir()
+        ro_file = cache_dir / "artifact.o"
+        ro_file.write_text("binary-cache\n", encoding="utf-8")
+        os.chmod(str(ro_file), 0o444)
+        os.chmod(str(cache_dir), 0o555)
+
+        real_run = subprocess.run
+
+        def _fail_wt_remove(cmd: List[str], *args: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, list) and "worktree" in cmd and "remove" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 128, "", "fatal: working trees containing submodules cannot be moved or removed"
+                )
+            return real_run(cmd, *args, **kwargs)
+
+        try:
+            # force=False MUST refuse without rmtree
+            ok_nf, reason_nf = asb.remove_managed_worktree(
+                self.repo, self.delegations_dir, "cdx-force-fallback", wt_path, force=False
+            )
+            self.assertFalse(ok_nf)
+            self.assertEqual(reason_nf, "dirty_worktree")
+            self.assertTrue(wt_path.is_dir())
+
+            # force=True falls back to bounded rmtree + git worktree prune cleanly
+            with mock.patch.object(subprocess, "run", side_effect=_fail_wt_remove):
+                ok_f, reason_f = asb.remove_managed_worktree(
+                    self.repo, self.delegations_dir, "cdx-force-fallback", wt_path, force=True
+                )
+            self.assertTrue(ok_f, reason_f)
+            self.assertEqual(reason_f, "removed")
+            self.assertFalse(wt_path.exists())
+            reg_after, err_after = asb._list_registered_worktrees(
+                self.repo.resolve(), timeout=10.0
+            )
+            self.assertIsNone(err_after)
+            assert reg_after is not None
+            self.assertNotIn(wt_path.resolve(), reg_after)
+        finally:
+            if cache_dir.exists():
+                os.chmod(str(cache_dir), 0o755)
+            if ro_file.exists():
+                os.chmod(str(ro_file), 0o644)
+
+    def test_deleted_repo_root_falls_back_to_repo_common_dir_and_dotgit(self) -> None:
+        main_git_dir = (self.repo / ".git").resolve()
+
+        # Simulate Swarm temporary linked worktree as repoRoot, which delegates two Codex worktrees
+        swarm_wt = self.root / "swarm-workspace"
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "add", "--detach", str(swarm_wt), "HEAD"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        wt_with_common = asb.create_managed_worktree(
+            swarm_wt, self.delegations_dir, "cdx-delroot-common"
+        )
+        wt_legacy = asb.create_managed_worktree(
+            swarm_wt, self.delegations_dir, "cdx-delroot-legacy"
+        )
+        (wt_with_common / "dirty1.txt").write_text("dirty1\n", encoding="utf-8")
+        (wt_legacy / "dirty2.txt").write_text("dirty2\n", encoding="utf-8")
+
+        # Delete the Swarm workspace dir so manifest.repoRoot no longer exists!
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "remove", "--force", str(swarm_wt)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.assertFalse(swarm_wt.exists())
+
+        # Case A: repoCommonDir present -> inspect & remove succeed via --git-dir=main_git_dir
+        ok_insp_a, reason_insp_a = asb.inspect_managed_worktree_for_cleanup(
+            swarm_wt,
+            self.delegations_dir,
+            "cdx-delroot-common",
+            wt_with_common,
+            force=True,
+            repo_common_dir=main_git_dir,
+        )
+        self.assertTrue(ok_insp_a, reason_insp_a)
+        ok_rm_a, reason_rm_a = asb.remove_managed_worktree(
+            swarm_wt,
+            self.delegations_dir,
+            "cdx-delroot-common",
+            wt_with_common,
+            force=True,
+            repo_common_dir=main_git_dir,
+        )
+        self.assertTrue(ok_rm_a, reason_rm_a)
+        self.assertFalse(wt_with_common.exists())
+
+        # Case B: legacy manifest (repoCommonDir=None) -> discovers main_git_dir from <workDir>/.git
+        ok_insp_b_nf, reason_insp_b_nf = asb.inspect_managed_worktree_for_cleanup(
+            swarm_wt,
+            self.delegations_dir,
+            "cdx-delroot-legacy",
+            wt_legacy,
+            force=False,
+            repo_common_dir=None,
+        )
+        self.assertFalse(ok_insp_b_nf)
+        self.assertEqual(reason_insp_b_nf, "dirty_worktree")
+
+        ok_rm_b, reason_rm_b = asb.remove_managed_worktree(
+            swarm_wt,
+            self.delegations_dir,
+            "cdx-delroot-legacy",
+            wt_legacy,
+            force=True,
+            repo_common_dir=None,
+        )
+        self.assertTrue(ok_rm_b, reason_rm_b)
+        self.assertFalse(wt_legacy.exists())
+
+        # Verify main repo worktree list is completely tidy
+        reg_after, _ = asb._list_registered_worktrees(self.repo.resolve(), timeout=10.0)
+        assert reg_after is not None
+        self.assertNotIn(wt_with_common.resolve(), reg_after)
+        self.assertNotIn(wt_legacy.resolve(), reg_after)
+
+    def test_deleted_parent_repo_force_fallback_and_nested_repo_case(self) -> None:
+        import shutil as _shutil
+
+        # Case 1: Nested git repo inside outer self.repo whose nested .git is later deleted
+        nested_repo = _make_git_repo(self.repo / "subproj")
+        wt_nested = asb.create_managed_worktree(
+            nested_repo, self.delegations_dir, "cdx-nested-gone"
+        )
+        (wt_nested / "cache.bin").write_text("cached\n", encoding="utf-8")
+        # Delete the nested .git directory (outer self.repo/.git still exists!)
+        _shutil.rmtree(str(nested_repo / ".git"))
+
+        # force=False MUST refuse
+        ok_nf, _ = asb.remove_managed_worktree(
+            nested_repo, self.delegations_dir, "cdx-nested-gone", wt_nested, force=False
+        )
+        self.assertFalse(ok_nf)
+        self.assertTrue(wt_nested.is_dir())
+
+        # force=True inspects and safely removes via bounded rmtree
+        ok_i, r_i = asb.inspect_managed_worktree_for_cleanup(
+            nested_repo, self.delegations_dir, "cdx-nested-gone", wt_nested, force=True
+        )
+        self.assertTrue(ok_i, r_i)
+        ok_f, r_f = asb.remove_managed_worktree(
+            nested_repo, self.delegations_dir, "cdx-nested-gone", wt_nested, force=True
+        )
+        self.assertTrue(ok_f, r_f)
+        self.assertFalse(wt_nested.exists())
+
+        # Case 2: Entire standalone parent repo deleted
+        temp_repo = _make_git_repo(self.root / "ephemeral-repo")
+        wt_eph = asb.create_managed_worktree(
+            temp_repo, self.delegations_dir, "cdx-eph-gone"
+        )
+        _shutil.rmtree(str(temp_repo))
+        ok_eph_nf, _ = asb.remove_managed_worktree(
+            temp_repo, self.delegations_dir, "cdx-eph-gone", wt_eph, force=False
+        )
+        self.assertFalse(ok_eph_nf)
+        self.assertTrue(wt_eph.is_dir())
+
+        ok_eph_f, r_eph_f = asb.remove_managed_worktree(
+            temp_repo, self.delegations_dir, "cdx-eph-gone", wt_eph, force=True
+        )
+        self.assertTrue(ok_eph_f, r_eph_f)
+        self.assertFalse(wt_eph.exists())
+
+    def test_remove_orphan_worktree_dir_prunes_parent_and_rejects_symlinks(self) -> None:
+        wt_orphan = asb.create_managed_worktree(
+            self.repo, self.delegations_dir, "cdx-orphan-01"
+        )
+        (wt_orphan / "scratch.txt").write_text("orphan\n", encoding="utf-8")
+
+        ok_rm, reason_rm, common = asb.remove_orphan_worktree_dir(
+            self.delegations_dir, "cdx-orphan-01"
+        )
+        self.assertTrue(ok_rm, reason_rm)
+        self.assertEqual(common, (self.repo / ".git").resolve())
+        self.assertFalse(wt_orphan.exists())
+        reg_after, _ = asb._list_registered_worktrees(self.repo.resolve(), timeout=10.0)
+        assert reg_after is not None
+        self.assertNotIn(wt_orphan.resolve(), reg_after)
+
+        # Symlink orphan MUST be rejected without deleting target
+        target_dir = self.root / "do-not-delete"
+        target_dir.mkdir()
+        (target_dir / "keep.txt").write_text("safe\n", encoding="utf-8")
+        sym_orphan = self.delegations_dir.resolve() / "worktrees" / "cdx-orphan-sym"
+        sym_orphan.symlink_to(target_dir)
+        ok_sym, reason_sym, _ = asb.remove_orphan_worktree_dir(
+            self.delegations_dir, "cdx-orphan-sym"
+        )
+        self.assertFalse(ok_sym)
+        self.assertEqual(reason_sym, "symlink_rejected")
+        self.assertTrue((target_dir / "keep.txt").is_file())
+
+    def test_p0_2_force_rmtree_handles_0000_subdir_and_0555_dir_with_symlink(self) -> None:
+        wt_path = asb.create_managed_worktree(
+            self.repo, self.delegations_dir, "cdx-p02-perms"
+        )
+        outside = self.root / "outside-symlink-target"
+        outside.mkdir()
+        outside_file = outside / "precious.txt"
+        outside_file.write_text("do not modify or delete\n", encoding="utf-8")
+        os.chmod(str(outside_file), 0o444)
+
+        # (a) Unreadable 0o000 cache subdir containing an inner file
+        unreadable_dir = wt_path / ".build" / "unreadable_dir"
+        unreadable_dir.mkdir(parents=True)
+        (unreadable_dir / "inner.o").write_text("obj\n", encoding="utf-8")
+        os.chmod(str(unreadable_dir), 0o000)
+
+        # (b) Read-only 0o555 cache subdir containing a symlink pointing outside the worktree
+        ro_dir = wt_path / ".build" / "ro_framework"
+        ro_dir.mkdir(parents=True)
+        (ro_dir / "link_out").symlink_to(outside_file)
+        os.chmod(str(ro_dir), 0o555)
+
+        real_run = subprocess.run
+
+        def _fail_wt_remove(cmd: List[str], *args: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, list) and "worktree" in cmd and "remove" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 128, "", "fatal: forced fallback test"
+                )
+            return real_run(cmd, *args, **kwargs)
+
+        try:
+            with mock.patch.object(subprocess, "run", side_effect=_fail_wt_remove):
+                ok, reason = asb.remove_managed_worktree(
+                    self.repo, self.delegations_dir, "cdx-p02-perms", wt_path, force=True
+                )
+            self.assertTrue(ok, reason)
+            self.assertEqual(reason, "removed")
+            self.assertFalse(wt_path.exists())
+            reg_after, err_after = asb._list_registered_worktrees(
+                self.repo.resolve(), timeout=10.0
+            )
+            self.assertIsNone(err_after)
+            assert reg_after is not None
+            self.assertNotIn(wt_path.resolve(), reg_after)
+            # External symlink target MUST remain completely untouched (including permissions!)
+            self.assertTrue(outside_file.is_file())
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "do not modify or delete\n")
+            self.assertEqual(stat.S_IMODE(outside_file.stat().st_mode), 0o444)
+        finally:
+            if unreadable_dir.exists():
+                os.chmod(str(unreadable_dir), 0o755)
+            if ro_dir.exists():
+                os.chmod(str(ro_dir), 0o755)
+            if outside_file.exists():
+                os.chmod(str(outside_file), 0o644)
 
 
 class TestResumeWriterLockRetry(unittest.TestCase):

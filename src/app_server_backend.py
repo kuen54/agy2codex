@@ -33,10 +33,12 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -281,12 +283,16 @@ def map_mode_to_policies(
     mode: str,
     cwd: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Map agy2codex mode ('yolo' | 'workspace') to exact v2 protocol fields.
+    """Map agy2codex mode ('yolo' | 'workspace' | 'readonly') to exact v2 protocol fields.
 
     Returns dict with:
       - approvalPolicy: AskForApproval ("never")
-      - sandbox: SandboxMode ("danger-full-access" | "workspace-write")
-      - sandboxPolicy: SandboxPolicy ({"type": "dangerFullAccess"} | {"type": "workspaceWrite"})
+      - sandbox: SandboxMode ("danger-full-access" | "workspace-write" | "read-only")
+      - sandboxPolicy: SandboxPolicy (
+            {"type": "dangerFullAccess"}
+            | {"type": "workspaceWrite", ...}
+            | {"type": "readOnly"}
+        )
     """
     if mode == "yolo":
         return {
@@ -304,7 +310,15 @@ def map_mode_to_policies(
             "sandbox": "workspace-write",
             "sandboxPolicy": policy,
         }
-    raise ValueError(f"Unsupported mode: {mode!r}; expected 'yolo' or 'workspace'")
+    if mode == "readonly":
+        return {
+            "approvalPolicy": "never",
+            "sandbox": "read-only",
+            "sandboxPolicy": {"type": "readOnly"},
+        }
+    raise ValueError(
+        f"Unsupported mode: {mode!r}; expected 'yolo', 'workspace', or 'readonly'"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -329,8 +343,8 @@ def handle_server_request(
 
     Approval and permission requests are strictly scoped: even when
     `mode == "yolo"`, unattributed or foreign-thread/foreign-turn requests
-    are always declined. Non-yolo modes (including `"workspace"` and
-    `"read-only"`) unconditionally decline all approvals and grant empty
+    are always declined. Non-yolo modes (including `"workspace"`, `"readonly"`,
+    and `"read-only"`) unconditionally decline all approvals and grant empty
     permissions.
     """
     p = params if isinstance(params, dict) else {}
@@ -3189,11 +3203,29 @@ def _strip_trailing_sep(path: Union[str, Path]) -> str:
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
 
 
+def _git_repo_prefix(
+    repo_path: Path,
+    *,
+    is_git_dir: bool = False,
+    no_optional_locks: bool = True,
+) -> List[str]:
+    cmd = ["git"]
+    if no_optional_locks:
+        cmd.append("--no-optional-locks")
+    if is_git_dir:
+        cmd.extend(["--git-dir", str(repo_path)])
+    else:
+        cmd.extend(["-C", str(repo_path)])
+    return cmd
+
+
 def _list_git_worktrees(
     repo_path: Path,
     timeout: float,
+    *,
+    is_git_dir: bool = False,
 ) -> Tuple[Optional[Dict[Path, Dict[str, Any]]], Optional[str]]:
-    """Parse `git --no-optional-locks -C <repo_path> worktree list --porcelain`.
+    """Parse `git --no-optional-locks (-C|--git-dir) <repo_path> worktree list --porcelain`.
 
     Returns `(worktrees_by_resolved_path, error)` where each entry contains:
       - `path`: resolved `Path`
@@ -3206,10 +3238,9 @@ def _list_git_worktrees(
     try:
         proc = subprocess.run(
             [
-                "git",
-                "--no-optional-locks",
-                "-C",
-                str(repo_path),
+                *_git_repo_prefix(
+                    repo_path, is_git_dir=is_git_dir, no_optional_locks=True
+                ),
                 "worktree",
                 "list",
                 "--porcelain",
@@ -3279,9 +3310,14 @@ def _list_git_worktrees(
 def _list_registered_worktrees(
     repo_path: Path,
     timeout: float,
+    *,
+    is_git_dir: bool = False,
 ) -> Tuple[Optional[Set[Path]], Optional[str]]:
     """Return the set of resolved worktree paths registered in `repo_path`."""
-    worktrees, err = _list_git_worktrees(repo_path, timeout=timeout)
+    if is_git_dir:
+        worktrees, err = _list_git_worktrees(repo_path, timeout=timeout, is_git_dir=True)
+    else:
+        worktrees, err = _list_git_worktrees(repo_path, timeout=timeout)
     if worktrees is None:
         return None, err
     return set(worktrees.keys()), None
@@ -3366,15 +3402,14 @@ def create_managed_worktree(
 def _resolve_git_common_dir(
     path: Path,
     timeout: float,
+    *,
+    is_git_dir: bool = False,
 ) -> Tuple[Optional[Path], Optional[str]]:
-    """Resolve `git --no-optional-locks -C <path> rev-parse --git-common-dir` to an absolute canonical Path."""
+    """Resolve `git --no-optional-locks (-C|--git-dir) <path> rev-parse --git-common-dir`."""
     try:
         proc = subprocess.run(
             [
-                "git",
-                "--no-optional-locks",
-                "-C",
-                str(path),
+                *_git_repo_prefix(path, is_git_dir=is_git_dir, no_optional_locks=True),
                 "rev-parse",
                 "--git-common-dir",
             ],
@@ -3528,6 +3563,8 @@ def _check_commit_referenced(
     repo_path: Path,
     commit_sha: Optional[str],
     timeout: float,
+    *,
+    is_git_dir: bool = False,
 ) -> Tuple[bool, str]:
     """Verify `commit_sha` is a valid commit reachable from at least one branch or tag in `repo_path`."""
     if not isinstance(commit_sha, str):
@@ -3539,10 +3576,9 @@ def _check_commit_referenced(
     try:
         refs_proc = subprocess.run(
             [
-                "git",
-                "--no-optional-locks",
-                "-C",
-                str(repo_path),
+                *_git_repo_prefix(
+                    repo_path, is_git_dir=is_git_dir, no_optional_locks=True
+                ),
                 "for-each-ref",
                 "--contains",
                 sha,
@@ -3581,6 +3617,8 @@ def _check_worktree_head_referenced(
     repo_path: Path,
     worktree_path: Path,
     timeout: float,
+    *,
+    is_git_dir: bool = False,
 ) -> Tuple[bool, str]:
     """Verify worktree's HEAD commit is reachable from at least one branch or tag in `repo_path`."""
     try:
@@ -3611,7 +3649,258 @@ def _check_worktree_head_referenced(
     if not wt_head:
         return False, "git_rev_parse_failed"
 
-    return _check_commit_referenced(repo_path, wt_head, timeout=timeout)
+    return _check_commit_referenced(
+        repo_path, wt_head, timeout=timeout, is_git_dir=is_git_dir
+    )
+
+
+def _discover_worktree_dotgit_info(
+    expected_wt: Path,
+) -> Tuple[str, Optional[Path], Optional[Path]]:
+    """Inspect `<expected_wt>/.git` without mutating Git state or following symlinks.
+
+    Returns `(kind, gitdir_path, common_dir_path)` where `kind` is one of:
+      - `"linked_worktree"`: `.git` is a regular file whose `gitdir:` exists and resolves
+        to an external parent `common_dir_path`.
+      - `"dangling_gitdir"`: `.git` is a regular file whose `gitdir:` (or its `commondir`)
+        no longer exists on disk.
+      - `"standalone_repo"`: `.git` is a directory (full standalone repo, not a linked worktree).
+      - `"symlink"`: `.git` or its `gitdir:` target is a symlink.
+      - `"invalid"`: `.git` file exists but does not contain a valid `gitdir:` line.
+      - `"none"`: no `.git` entry exists inside `expected_wt`.
+    """
+    dotgit = expected_wt / ".git"
+    dotgit_raw = _strip_trailing_sep(dotgit)
+    if os.path.islink(dotgit_raw):
+        return "symlink", None, None
+    if dotgit.is_dir():
+        return "standalone_repo", None, None
+    if not dotgit.is_file():
+        return "none", None, None
+
+    try:
+        with dotgit.open("r", encoding="utf-8", errors="replace") as fh:
+            raw_text = fh.read(8192)
+    except OSError:
+        return "invalid", None, None
+
+    raw_gitdir = ""
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if s.lower().startswith("gitdir:"):
+            raw_gitdir = s[len("gitdir:") :].strip()
+            break
+    if not raw_gitdir:
+        return "invalid", None, None
+
+    gitdir_cand = Path(raw_gitdir)
+    if not gitdir_cand.is_absolute():
+        gitdir_cand = expected_wt / gitdir_cand
+    if os.path.islink(_strip_trailing_sep(gitdir_cand)):
+        return "symlink", None, None
+    if not gitdir_cand.is_dir():
+        return "dangling_gitdir", gitdir_cand, None
+
+    try:
+        gitdir_resolved = gitdir_cand.resolve()
+    except OSError:
+        return "dangling_gitdir", gitdir_cand, None
+
+    common_dir: Optional[Path] = None
+    commondir_file = gitdir_resolved / "commondir"
+    if commondir_file.is_file() and not os.path.islink(_strip_trailing_sep(commondir_file)):
+        try:
+            raw_cd = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            raw_cd = ""
+        if raw_cd:
+            cd_cand = Path(raw_cd)
+            if not cd_cand.is_absolute():
+                cd_cand = gitdir_resolved / cd_cand
+            try:
+                cd_res = cd_cand.resolve()
+            except OSError:
+                cd_res = None
+            if cd_res is not None and cd_res.is_dir():
+                common_dir = cd_res
+    elif (
+        gitdir_resolved.parent.name == "worktrees"
+        and gitdir_resolved.parent.parent.is_dir()
+    ):
+        common_dir = gitdir_resolved.parent.parent.resolve()
+
+    if common_dir is None:
+        return "dangling_gitdir", gitdir_resolved, None
+    if common_dir == expected_wt or expected_wt in common_dir.parents:
+        return "invalid", gitdir_resolved, None
+    return "linked_worktree", gitdir_resolved, common_dir
+
+
+def _rmtree_make_writable_no_symlink(path_str: str, root_str: str) -> None:
+    try:
+        target_str = _strip_trailing_sep(path_str)
+        if not (
+            target_str == root_str or target_str.startswith(root_str + os.sep)
+        ):
+            return
+        parent = _strip_trailing_sep(os.path.dirname(target_str))
+        if (
+            parent
+            and (parent == root_str or parent.startswith(root_str + os.sep))
+            and not os.path.islink(parent)
+        ):
+            pst = os.lstat(parent)
+            if stat.S_ISDIR(pst.st_mode):
+                os.chmod(parent, pst.st_mode | stat.S_IRWXU)
+        if not os.path.islink(target_str):
+            st = os.lstat(target_str)
+            if stat.S_ISDIR(st.st_mode):
+                os.chmod(target_str, st.st_mode | stat.S_IRWXU)
+            elif stat.S_ISREG(st.st_mode):
+                os.chmod(target_str, st.st_mode | stat.S_IWUSR | stat.S_IRUSR)
+    except OSError:
+        pass
+
+
+def _safe_rmtree_managed_dir(
+    delegations_dir: Union[str, Path],
+    job_id: str,
+    target_dir: Path,
+) -> Tuple[bool, str]:
+    """Strictly bounded `shutil.rmtree` ONLY for a verified non-symlink directory at
+    `<delegations_dir.resolve()>/worktrees/<job_id>`.
+    """
+    expected_wt, shape_err = _validate_worktree_path_shape(
+        delegations_dir, job_id, target_dir
+    )
+    if expected_wt is None:
+        return False, shape_err or "path_mismatch"
+    if os.path.islink(_strip_trailing_sep(expected_wt)):
+        return False, "symlink_rejected"
+    if not expected_wt.exists():
+        return True, "removed"
+    if not expected_wt.is_dir():
+        return False, "worktree_not_directory"
+
+    worktrees_root = Path(delegations_dir).resolve() / "worktrees"
+    if os.path.islink(_strip_trailing_sep(worktrees_root)):
+        return False, "symlink_rejected"
+    if expected_wt.parent.resolve() != worktrees_root or expected_wt.resolve() != expected_wt:
+        return False, "path_mismatch"
+
+    root_str = _strip_trailing_sep(expected_wt)
+    retryable_funcs = (os.unlink, os.rmdir)
+
+    def _run_rmtree_pass() -> None:
+        if sys.version_info >= (3, 12):
+            def _onexc(func: Any, path_str: str, _exc: BaseException) -> None:
+                _rmtree_make_writable_no_symlink(path_str, root_str)
+                if func in retryable_funcs:
+                    try:
+                        func(path_str)
+                    except OSError:
+                        pass
+
+            shutil.rmtree(root_str, onexc=_onexc)
+        else:
+            def _onerror(func: Any, path_str: str, _exc_info: Any) -> None:
+                _rmtree_make_writable_no_symlink(path_str, root_str)
+                if func in retryable_funcs:
+                    try:
+                        func(path_str)
+                    except OSError:
+                        pass
+
+            shutil.rmtree(root_str, onerror=_onerror)
+
+    _run_rmtree_pass()
+    if expected_wt.exists():
+        _run_rmtree_pass()
+
+    if expected_wt.exists():
+        return False, "worktree_still_exists"
+    return True, "removed"
+
+
+def prune_repo_worktrees(
+    repo_target: Union[str, Path],
+    *,
+    is_git_dir: bool = False,
+    timeout: float = 15.0,
+) -> bool:
+    """Best-effort `git worktree prune` on a repository checkout or `--git-dir`."""
+    target = Path(repo_target)
+    if not target.is_dir():
+        return False
+    cmd = [
+        *_git_repo_prefix(target, is_git_dir=is_git_dir, no_optional_locks=False),
+        "worktree",
+        "prune",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def resolve_worktree_prune_target(
+    repo_root: Optional[Union[str, Path]],
+    worktree_path: Optional[Union[str, Path]],
+    *,
+    repo_common_dir: Optional[Union[str, Path]] = None,
+    timeout: float = 10.0,
+) -> Optional[Tuple[Path, bool]]:
+    """Resolve `(git_target_path, is_git_dir)` for running `git worktree prune`.
+
+    Handles deleted `repoRoot` (e.g. cleaned-up Swarm worktree) by falling back to
+    `repoCommonDir` and then `<workDir>/.git` (`gitdir:` + `commondir`).
+    """
+    if repo_root:
+        rp = Path(repo_root)
+        if rp.is_dir():
+            common, _ = _resolve_git_common_dir(rp.resolve(), timeout=timeout)
+            if common is not None:
+                return common, True
+    if repo_common_dir:
+        rcd = Path(repo_common_dir)
+        if rcd.is_dir():
+            common, _ = _resolve_git_common_dir(
+                rcd.resolve(), timeout=timeout, is_git_dir=True
+            )
+            if common is not None:
+                return common, True
+    if worktree_path:
+        wt_str = _strip_trailing_sep(worktree_path)
+        if wt_str and not os.path.islink(wt_str):
+            wt_p = Path(wt_str)
+            if wt_p.is_dir():
+                kind, _gd, common = _discover_worktree_dotgit_info(wt_p.resolve())
+                if kind == "linked_worktree" and common is not None:
+                    verified, _ = _resolve_git_common_dir(
+                        common, timeout=timeout, is_git_dir=True
+                    )
+                    if verified is not None:
+                        return verified, True
+    return None
+
+
+@dataclass
+class _WorktreeInspection:
+    ok: bool
+    reason: str
+    git_target: Optional[Path]
+    is_git_dir: bool
+    expected_wt: Optional[Path]
+    exists_on_disk: bool
+    parent_repo_missing: bool = False
 
 
 def _inspect_managed_worktree_internal(
@@ -3621,54 +3910,277 @@ def _inspect_managed_worktree_internal(
     worktree_path: Union[str, Path],
     *,
     force: bool = False,
+    repo_common_dir: Optional[Union[str, Path]] = None,
     timeout: float = 10.0,
-) -> Tuple[bool, str, Optional[Path], Optional[Path], bool]:
+) -> _WorktreeInspection:
     """Read-only inspection shared by `inspect_managed_worktree_for_cleanup` and `remove_managed_worktree`.
 
-    Returns `(ok, reason, repo_path, expected_wt, exists_on_disk)`.
     Uses `git --no-optional-locks` for all git inspections so the index is never modified.
+    When `repo_root` no longer exists (e.g. a deleted Swarm workspace), falls back to
+    `repo_common_dir` and then `<workDir>/.git` (`gitdir:` + `commondir`). Under `force=True`,
+    if the parent `.git` repo itself was deleted (`dangling_gitdir` / missing repo), marks
+    `parent_repo_missing=True` so forced cleanup can safely remove `<delegations_dir>/worktrees/<job_id>`.
     """
     expected_wt, shape_err = _validate_worktree_path_shape(
         delegations_dir, job_id, worktree_path
     )
     if expected_wt is None:
-        return False, shape_err or "path_mismatch", None, None, False
+        return _WorktreeInspection(
+            False, shape_err or "path_mismatch", None, False, None, False
+        )
 
-    repo_path = Path(repo_root).resolve()
-    worktrees, list_err = _list_git_worktrees(repo_path, timeout=timeout)
-    if worktrees is None:
-        return False, list_err or "git_worktree_list_failed", repo_path, expected_wt, False
+    if os.path.islink(_strip_trailing_sep(expected_wt)):
+        return _WorktreeInspection(
+            False, "symlink_rejected", None, False, expected_wt, False
+        )
+
+    exists_on_disk = expected_wt.exists()
+    if exists_on_disk and not expected_wt.is_dir():
+        return _WorktreeInspection(
+            False, "worktree_not_directory", None, False, expected_wt, True
+        )
+
+    repo_path: Optional[Path] = None
+    if isinstance(repo_root, (str, Path)) and str(repo_root).strip():
+        repo_path = Path(repo_root).resolve()
+
+    git_target: Optional[Path] = None
+    is_git_dir = False
+    worktrees: Optional[Dict[Path, Dict[str, Any]]] = None
+    list_err: Optional[str] = None
+    had_live_parent_repo = False
+
+    # 1. Primary: manifest.repoRoot (when it still exists on disk)
+    if repo_path is not None and repo_path.is_dir():
+        worktrees, list_err = _list_git_worktrees(repo_path, timeout=timeout)
+        if worktrees is not None:
+            had_live_parent_repo = True
+            if expected_wt in worktrees:
+                git_target = repo_path
+                is_git_dir = False
+            else:
+                # Repo exists and is a valid Git repo, but does not register expected_wt.
+                # Only allow dangling-gitdir fallback under force=True (e.g., nested .git
+                # was deleted inside an outer Git repo). Plain unregistered dirs and live
+                # foreign-repo worktrees remain strictly rejected as unregistered_worktree!
+                if force and exists_on_disk:
+                    dot_kind, _gd, _cd = _discover_worktree_dotgit_info(expected_wt)
+                    if dot_kind == "dangling_gitdir":
+                        return _WorktreeInspection(
+                            True,
+                            "ok",
+                            None,
+                            False,
+                            expected_wt,
+                            True,
+                            parent_repo_missing=True,
+                        )
+                    if dot_kind == "symlink":
+                        return _WorktreeInspection(
+                            False, "symlink_rejected", repo_path, False, expected_wt, True
+                        )
+                return _WorktreeInspection(
+                    False,
+                    "unregistered_worktree",
+                    repo_path,
+                    False,
+                    expected_wt,
+                    exists_on_disk,
+                )
+
+    # 2. Fallback A: manifest.repoCommonDir (when repoRoot was deleted or is no longer a Git repo)
+    if git_target is None and not had_live_parent_repo and repo_common_dir:
+        rcd_str = str(repo_common_dir).strip()
+        if rcd_str:
+            rcd_path = Path(rcd_str).resolve()
+            if rcd_path.is_dir():
+                wt_map, wt_err = _list_git_worktrees(
+                    rcd_path, timeout=timeout, is_git_dir=True
+                )
+                if wt_map is not None:
+                    had_live_parent_repo = True
+                    if expected_wt in wt_map:
+                        git_target = rcd_path
+                        is_git_dir = True
+                        worktrees = wt_map
+                    else:
+                        if force and exists_on_disk:
+                            dot_kind, _gd, _cd = _discover_worktree_dotgit_info(
+                                expected_wt
+                            )
+                            if dot_kind == "dangling_gitdir":
+                                return _WorktreeInspection(
+                                    True,
+                                    "ok",
+                                    None,
+                                    False,
+                                    expected_wt,
+                                    True,
+                                    parent_repo_missing=True,
+                                )
+                            if dot_kind == "symlink":
+                                return _WorktreeInspection(
+                                    False,
+                                    "symlink_rejected",
+                                    rcd_path,
+                                    True,
+                                    expected_wt,
+                                    True,
+                                )
+                        return _WorktreeInspection(
+                            False,
+                            "unregistered_worktree",
+                            rcd_path,
+                            True,
+                            expected_wt,
+                            exists_on_disk,
+                        )
+                elif list_err is None:
+                    list_err = wt_err
+
+    # 3. Fallback B: parse `<workDir>/.git` (`gitdir:` + `commondir`) for legacy manifests
+    #    missing repoCommonDir when repoRoot was deleted, or detect deleted parent `.git`.
+    if git_target is None and not had_live_parent_repo:
+        if exists_on_disk:
+            dot_kind, _gd, disc_common = _discover_worktree_dotgit_info(expected_wt)
+            if dot_kind == "symlink":
+                return _WorktreeInspection(
+                    False, "symlink_rejected", None, False, expected_wt, True
+                )
+            if dot_kind == "standalone_repo":
+                return _WorktreeInspection(
+                    False, "git_common_dir_mismatch", None, False, expected_wt, True
+                )
+            if dot_kind == "linked_worktree" and disc_common is not None:
+                wt_map, wt_err = _list_git_worktrees(
+                    disc_common, timeout=timeout, is_git_dir=True
+                )
+                if wt_map is not None:
+                    if expected_wt in wt_map:
+                        git_target = disc_common
+                        is_git_dir = True
+                        worktrees = wt_map
+                    else:
+                        return _WorktreeInspection(
+                            False,
+                            "unregistered_worktree",
+                            disc_common,
+                            True,
+                            expected_wt,
+                            True,
+                        )
+                elif force:
+                    return _WorktreeInspection(
+                        True,
+                        "ok",
+                        None,
+                        False,
+                        expected_wt,
+                        True,
+                        parent_repo_missing=True,
+                    )
+                else:
+                    return _WorktreeInspection(
+                        False,
+                        wt_err or list_err or "git_worktree_list_failed",
+                        disc_common,
+                        True,
+                        expected_wt,
+                        True,
+                    )
+            elif force and (
+                dot_kind == "dangling_gitdir"
+                or (
+                    dot_kind == "none"
+                    and (repo_path is None or not repo_path.is_dir())
+                )
+            ):
+                return _WorktreeInspection(
+                    True,
+                    "ok",
+                    None,
+                    False,
+                    expected_wt,
+                    True,
+                    parent_repo_missing=True,
+                )
+            else:
+                return _WorktreeInspection(
+                    False,
+                    list_err or "parent_repo_missing",
+                    repo_path,
+                    False,
+                    expected_wt,
+                    True,
+                )
+        else:
+            return _WorktreeInspection(
+                False,
+                list_err or "unregistered_worktree",
+                repo_path,
+                False,
+                expected_wt,
+                False,
+            )
+
+    assert git_target is not None and worktrees is not None
     entry = worktrees.get(expected_wt)
     if entry is None:
-        return False, "unregistered_worktree", repo_path, expected_wt, False
+        return _WorktreeInspection(
+            False, "unregistered_worktree", git_target, is_git_dir, expected_wt, exists_on_disk
+        )
 
     # Re-check symlink right before filesystem / git operations
     if os.path.islink(_strip_trailing_sep(expected_wt)):
-        return False, "symlink_rejected", repo_path, expected_wt, False
+        return _WorktreeInspection(
+            False, "symlink_rejected", git_target, is_git_dir, expected_wt, False
+        )
 
     if not force and entry.get("locked"):
-        return False, "worktree_locked", repo_path, expected_wt, expected_wt.exists()
+        return _WorktreeInspection(
+            False, "worktree_locked", git_target, is_git_dir, expected_wt, exists_on_disk
+        )
 
-    if not expected_wt.exists():
+    if not exists_on_disk:
         if not force:
             head_ok, head_reason = _check_commit_referenced(
-                repo_path, entry.get("head"), timeout=timeout
+                git_target, entry.get("head"), timeout=timeout, is_git_dir=is_git_dir
             )
             if not head_ok:
-                return False, head_reason, repo_path, expected_wt, False
-        return True, "ok", repo_path, expected_wt, False
+                return _WorktreeInspection(
+                    False, head_reason, git_target, is_git_dir, expected_wt, False
+                )
+        return _WorktreeInspection(
+            True, "ok", git_target, is_git_dir, expected_wt, False
+        )
 
-    if not expected_wt.is_dir():
-        return False, "worktree_not_directory", repo_path, expected_wt, True
-
-    repo_common, repo_common_err = _resolve_git_common_dir(repo_path, timeout=timeout)
+    repo_common, repo_common_err = _resolve_git_common_dir(
+        git_target, timeout=timeout, is_git_dir=is_git_dir
+    )
     if repo_common is None:
-        return False, repo_common_err or "git_common_dir_failed", repo_path, expected_wt, True
+        return _WorktreeInspection(
+            False,
+            repo_common_err or "git_common_dir_failed",
+            git_target,
+            is_git_dir,
+            expected_wt,
+            True,
+        )
     wt_common, wt_common_err = _resolve_git_common_dir(expected_wt, timeout=timeout)
     if wt_common is None:
-        return False, wt_common_err or "git_common_dir_failed", repo_path, expected_wt, True
-    if wt_common != repo_common:
-        return False, "git_common_dir_mismatch", repo_path, expected_wt, True
+        if not (force and not (expected_wt / ".git").exists()):
+            return _WorktreeInspection(
+                False,
+                wt_common_err or "git_common_dir_failed",
+                git_target,
+                is_git_dir,
+                expected_wt,
+                True,
+            )
+    elif wt_common != repo_common:
+        return _WorktreeInspection(
+            False, "git_common_dir_mismatch", git_target, is_git_dir, expected_wt, True
+        )
 
     if not force:
         try:
@@ -3689,21 +4201,33 @@ def _inspect_managed_worktree_internal(
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            return False, "git_status_timeout", repo_path, expected_wt, True
+            return _WorktreeInspection(
+                False, "git_status_timeout", git_target, is_git_dir, expected_wt, True
+            )
         except (OSError, subprocess.SubprocessError):
-            return False, "git_status_failed", repo_path, expected_wt, True
+            return _WorktreeInspection(
+                False, "git_status_failed", git_target, is_git_dir, expected_wt, True
+            )
         if st_proc.returncode != 0:
-            return False, "git_status_failed", repo_path, expected_wt, True
+            return _WorktreeInspection(
+                False, "git_status_failed", git_target, is_git_dir, expected_wt, True
+            )
         if st_proc.stdout.strip():
-            return False, "dirty_worktree", repo_path, expected_wt, True
+            return _WorktreeInspection(
+                False, "dirty_worktree", git_target, is_git_dir, expected_wt, True
+            )
 
         head_ok, head_reason = _check_worktree_head_referenced(
-            repo_path, expected_wt, timeout=timeout
+            git_target, expected_wt, timeout=timeout, is_git_dir=is_git_dir
         )
         if not head_ok:
-            return False, head_reason, repo_path, expected_wt, True
+            return _WorktreeInspection(
+                False, head_reason, git_target, is_git_dir, expected_wt, True
+            )
 
-    return True, "ok", repo_path, expected_wt, True
+    return _WorktreeInspection(
+        True, "ok", git_target, is_git_dir, expected_wt, True
+    )
 
 
 def inspect_managed_worktree_for_cleanup(
@@ -3712,23 +4236,26 @@ def inspect_managed_worktree_for_cleanup(
     job_id: str,
     worktree_path: Union[str, Path],
     *,
+    force: bool = False,
+    repo_common_dir: Optional[Union[str, Path]] = None,
     timeout: float = 10.0,
 ) -> Tuple[bool, str]:
-    """Strictly read-only check mirroring `remove_managed_worktree(..., force=False)`.
+    """Strictly read-only check mirroring `remove_managed_worktree(..., force=force)`.
 
     Runs the exact same symlink, path, registration, `locked`, dirty (`git --no-optional-locks status`),
     and `HEAD` reachability (including missing-dir porcelain `HEAD`) checks without mutating
     the filesystem or refreshing Git's index.
     """
-    ok, reason, _repo_path, _expected_wt, _exists = _inspect_managed_worktree_internal(
+    insp = _inspect_managed_worktree_internal(
         repo_root,
         delegations_dir,
         job_id,
         worktree_path,
-        force=False,
+        force=force,
+        repo_common_dir=repo_common_dir,
         timeout=timeout,
     )
-    return ok, reason
+    return insp.ok, insp.reason
 
 
 def remove_managed_worktree(
@@ -3738,42 +4265,84 @@ def remove_managed_worktree(
     worktree_path: Union[str, Path],
     force: bool = False,
     *,
+    repo_common_dir: Optional[Union[str, Path]] = None,
     timeout: float = 30.0,
 ) -> Tuple[bool, str]:
-    """Safely remove a managed Git worktree without ever falling back to `rmtree`.
+    """Safely remove a managed Git worktree.
 
     Returns `(removed: bool, reason: str)`.
     - Rejects symlinks BEFORE resolving (`symlink_rejected`).
     - Verifies exact `<delegations_dir>/worktrees/<job_id>` path (`path_mismatch`).
-    - Verifies the worktree is registered in `git --no-optional-locks worktree list --porcelain`
-      (`unregistered_worktree`) and shares `repo_root`'s `--git-common-dir`.
+    - Resolves parent Git repo from `repo_root`, falling back to `repo_common_dir` and
+      `<workDir>/.git` (`gitdir:` + `commondir`) when `repo_root` no longer exists.
     - When `force=False` (default):
       - Refuses locked worktrees (`worktree_locked`), even when the directory is missing on disk.
       - Checks `git --no-optional-locks status --porcelain` and refuses if dirty (`dirty_worktree`).
       - Verifies `HEAD` commit is reachable from at least one persistent branch or tag
         (`refs/heads` or `refs/tags`), including porcelain `HEAD` when the directory is missing
         on disk; refuses otherwise (`unreferenced_detached_commits`).
-    - Never calls repo-wide `git worktree prune` or `shutil.rmtree`.
-    - Re-lists `git worktree list --porcelain` after removal to verify the exact
-      target registration actually disappeared before returning `(True, "removed")`.
+      - Never calls repo-wide `git worktree prune` or `shutil.rmtree`.
+    - When `force=True`:
+      - Allows dirty, locked, and detached-unreferenced managed worktrees.
+      - Attempts `git worktree remove --force --force` first; if that fails (e.g., nested
+        submodules/build caches or read-only files), falls back to strictly bounded
+        `shutil.rmtree` + best-effort unlock + `git worktree prune`.
+      - If the parent `.git` repo itself was deleted (`dangling_gitdir`), safely removes the
+        validated `<delegations_dir>/worktrees/<job_id>` directory via bounded `shutil.rmtree`.
+    - Re-lists `git worktree list --porcelain` after removal (when a parent repo exists) to
+      verify the exact target registration actually disappeared before returning `(True, "removed")`.
     """
-    ok, reason, repo_path, expected_wt, exists_on_disk = _inspect_managed_worktree_internal(
+    insp = _inspect_managed_worktree_internal(
         repo_root,
         delegations_dir,
         job_id,
         worktree_path,
         force=force,
+        repo_common_dir=repo_common_dir,
         timeout=timeout,
     )
-    if not ok or repo_path is None or expected_wt is None:
-        return False, reason
+    if not insp.ok or insp.expected_wt is None:
+        return False, insp.reason
+
+    expected_wt = insp.expected_wt
+    git_target = insp.git_target
+    is_git_dir = insp.is_git_dir
+
+    # Parent .git repo itself no longer exists: only allowed when force=True and strictly bounded
+    if insp.parent_repo_missing or git_target is None:
+        if not force:
+            return False, insp.reason or "parent_repo_missing"
+        return _safe_rmtree_managed_dir(delegations_dir, job_id, expected_wt)
+
+    git_prefix = _git_repo_prefix(
+        git_target, is_git_dir=is_git_dir, no_optional_locks=False
+    )
+
+    def _list_after() -> Tuple[Optional[Set[Path]], Optional[str]]:
+        if is_git_dir:
+            return _list_registered_worktrees(git_target, timeout=timeout, is_git_dir=True)
+        return _list_registered_worktrees(git_target, timeout=timeout)
+
+    def _unlock_and_prune() -> None:
+        try:
+            subprocess.run(
+                [*git_prefix, "worktree", "unlock", str(expected_wt)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        prune_repo_worktrees(git_target, is_git_dir=is_git_dir, timeout=timeout)
 
     # If registered in git but missing on disk, perform TARGETED removal ONLY
-    # (never repo-wide `git worktree prune`), then re-list to verify target disappeared.
-    if not exists_on_disk:
-        rm_cmd = ["git", "-C", str(repo_path), "worktree", "remove"]
+    # (for force=False, never repo-wide `git worktree prune`), then re-list to verify.
+    if not insp.exists_on_disk:
+        rm_cmd = [*git_prefix, "worktree", "remove"]
         if force:
-            rm_cmd.append("--force")
+            rm_cmd.extend(["--force", "--force"])
         rm_cmd.append(str(expected_wt))
         try:
             rm_missing = subprocess.run(
@@ -3789,20 +4358,27 @@ def remove_managed_worktree(
         except (OSError, subprocess.SubprocessError):
             return False, "git_worktree_remove_error"
 
-        registered_after, list_err_after = _list_registered_worktrees(
-            repo_path, timeout=timeout
-        )
+        registered_after, list_err_after = _list_after()
         if registered_after is None:
             return False, list_err_after or "git_worktree_list_failed"
-        if expected_wt in registered_after or rm_missing.returncode != 0:
-            return False, "missing_worktree_still_registered"
-        return True, "removed"
+        if expected_wt not in registered_after and (rm_missing.returncode == 0 or force):
+            return True, "removed"
+        if force:
+            _unlock_and_prune()
+            registered_after, list_err_after = _list_after()
+            if registered_after is None:
+                return False, list_err_after or "git_worktree_list_failed"
+            if expected_wt not in registered_after:
+                return True, "removed"
+        return False, "missing_worktree_still_registered"
 
-    cmd = ["git", "-C", str(repo_path), "worktree", "remove"]
+    cmd = [*git_prefix, "worktree", "remove"]
     if force:
-        cmd.append("--force")
+        cmd.extend(["--force", "--force"])
     cmd.append(str(expected_wt))
 
+    remove_rc: Optional[int] = None
+    remove_err = ""
     try:
         proc = subprocess.run(
             cmd,
@@ -3812,31 +4388,149 @@ def remove_managed_worktree(
             timeout=timeout,
             check=False,
         )
+        remove_rc = proc.returncode
+        remove_err = (proc.stderr or proc.stdout or "").strip()
     except subprocess.TimeoutExpired:
-        return False, "git_worktree_remove_timeout"
+        if not force:
+            return False, "git_worktree_remove_timeout"
+        remove_err = "git_worktree_remove_timeout"
     except (OSError, subprocess.SubprocessError):
-        return False, "git_worktree_remove_error"
+        if not force:
+            return False, "git_worktree_remove_error"
+        remove_err = "git_worktree_remove_error"
 
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        if not force and ("modified or untracked" in err.lower() or "dirty" in err.lower()):
-            return False, "dirty_worktree"
-        if not force and "locked" in err.lower():
-            return False, "worktree_locked"
-        return False, f"git_worktree_remove_failed: {err}" if err else "git_worktree_remove_failed"
+    if remove_rc != 0 or expected_wt.exists():
+        if not force:
+            if remove_rc != 0:
+                if "modified or untracked" in remove_err.lower() or "dirty" in remove_err.lower():
+                    return False, "dirty_worktree"
+                if "locked" in remove_err.lower():
+                    return False, "worktree_locked"
+                return (
+                    False,
+                    f"git_worktree_remove_failed: {remove_err}"
+                    if remove_err
+                    else "git_worktree_remove_failed",
+                )
+            return False, "worktree_still_exists"
 
-    if expected_wt.exists():
-        return False, "worktree_still_exists"
+        # Safe force fallback: strictly bounded rmtree + unlock + git worktree prune
+        if expected_wt.exists():
+            rm_ok, rm_reason = _safe_rmtree_managed_dir(
+                delegations_dir, job_id, expected_wt
+            )
+            if not rm_ok:
+                return False, rm_reason
+        _unlock_and_prune()
 
-    registered_after, list_err_after = _list_registered_worktrees(
-        repo_path, timeout=timeout
-    )
+    registered_after, list_err_after = _list_after()
     if registered_after is None:
         return False, list_err_after or "git_worktree_list_failed"
     if expected_wt in registered_after:
+        if force:
+            _unlock_and_prune()
+            registered_after, list_err_after = _list_after()
+            if registered_after is None:
+                return False, list_err_after or "git_worktree_list_failed"
+            if expected_wt not in registered_after:
+                return True, "removed"
         return False, "worktree_still_registered"
 
     return True, "removed"
+
+
+def remove_orphan_worktree_dir(
+    delegations_dir: Union[str, Path],
+    dir_name: str,
+    *,
+    timeout: float = 30.0,
+) -> Tuple[bool, str, Optional[Path]]:
+    """Safely remove an orphan directory inside `<delegations_dir>/worktrees/<dir_name>`.
+
+    Returns `(removed, reason, discovered_git_common_dir)`.
+    Rejects symlinks, invalid job IDs, and standalone `.git/` repositories.
+    """
+    try:
+        safe_id = _validate_job_id(dir_name)
+    except ValueError:
+        return False, "invalid_job_id", None
+
+    delegations_resolved = Path(delegations_dir).resolve()
+    target = delegations_resolved / "worktrees" / safe_id
+    expected_wt, shape_err = _validate_worktree_path_shape(
+        delegations_dir, safe_id, target
+    )
+    if expected_wt is None:
+        return False, shape_err or "path_mismatch", None
+    if os.path.islink(_strip_trailing_sep(expected_wt)):
+        return False, "symlink_rejected", None
+    if not expected_wt.exists():
+        return True, "removed", None
+    if not expected_wt.is_dir():
+        return False, "worktree_not_directory", None
+
+    dot_kind, _gd, common_dir = _discover_worktree_dotgit_info(expected_wt)
+    if dot_kind == "symlink":
+        return False, "symlink_rejected", None
+    if dot_kind == "standalone_repo":
+        return False, "standalone_repo_rejected", None
+
+    verified_common: Optional[Path] = None
+    if dot_kind == "linked_worktree" and common_dir is not None:
+        verified_common, _ = _resolve_git_common_dir(
+            common_dir, timeout=timeout, is_git_dir=True
+        )
+        if verified_common is not None:
+            try:
+                subprocess.run(
+                    [
+                        "git",
+                        "--git-dir",
+                        str(verified_common),
+                        "worktree",
+                        "remove",
+                        "--force",
+                        "--force",
+                        str(expected_wt),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    if expected_wt.exists():
+        rm_ok, rm_reason = _safe_rmtree_managed_dir(
+            delegations_dir, safe_id, expected_wt
+        )
+        if not rm_ok:
+            return False, rm_reason, verified_common
+
+    if verified_common is not None:
+        try:
+            subprocess.run(
+                [
+                    "git",
+                    "--git-dir",
+                    str(verified_common),
+                    "worktree",
+                    "unlock",
+                    str(expected_wt),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        prune_repo_worktrees(verified_common, is_git_dir=True, timeout=timeout)
+
+    return True, "removed", verified_common
 
 
 # ---------------------------------------------------------------------------

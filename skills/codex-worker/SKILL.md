@@ -12,8 +12,9 @@ Orchestrate OpenAI Codex CLI as a delegated coding worker from Antigravity (`agy
 1. **Permission modes**:
    - Default is `--mode yolo` (`--dangerously-bypass-approvals-and-sandbox` on `exec`; `approvalPolicy="never"` + `danger-full-access` on `app-server`, where only `--mode yolo` auto-approves escalated approval requests): full-speed non-interactive execution without approval deadlocks.
    - Use `--mode workspace` (`-c approval_policy="never" --sandbox workspace-write` on `exec`; `workspace-write` on `app-server`, where escalated permission/command/file approvals are **declined** rather than auto-approved) when the user asks for lighter workspace-only sandboxing.
+   - **Use `--mode readonly` as the standard mode for all read-only code/design reviews and audits** (`-c approval_policy="never" --sandbox read-only` on `exec`; `sandbox: "read-only"` / `sandboxPolicy: {"type": "readOnly"}` + `approvalPolicy="never"` on `app-server`, where escalated approvals are **declined** just like `workspace`): **skips the repo single-writer lock** on both backends and is preserved across `resume` rounds. Sharded module reviews on the same repo can run concurrently on the main checkout with **zero `--worktree` overhead** and zero write-lock contention.
    - Never pass `--ephemeral` (breaks session persistence and `codex resume` takeover) or `--full-auto`.
-   - Always rely on Git (`baseCommit` is recorded automatically), repo single-writer locks (or `--worktree`), and explicit forbidden actions in the spec for safety.
+   - Always rely on Git (`baseCommit` is recorded automatically), repo single-writer locks (or `--worktree` for concurrent writes / `--mode readonly` for concurrent read-only reviews), and explicit forbidden actions in the spec for safety.
 
 2. **Model, reasoning effort, & service tier (Fast mode)**:
    - **Default & Quality-First Effort Policy**:
@@ -53,11 +54,12 @@ Orchestrate OpenAI Codex CLI as a delegated coding worker from Antigravity (`agy
    - For **local execution results** (`done` / `need_parent_input` / `blocked` / `failed`), `phase: "finalizing"` may appear while `state` is still `"running"` (draining/closing), and terminal state is never published before process exit. By contrast, **external stop commands (`cancel` / `takeover`)** write the protected state (`cancelled` / `human_takeover`) immediately to fence against races, then stop the worker and verify `childStopped` before releasing the repo lock or launching `takeover --exec` (if stop is unconfirmed, the repo lock is kept and verification is required on retry).
    - Only pass `--parent` / `--root-parent` when running outside an Antigravity session or testing explicitly.
 
-5. **Single-writer safety & `--worktree` isolation**:
-   - By default, `agy2codex start` acquires a repo-scoped single-writer lock (`~/.gemini/antigravity-cli/delegations/locks/`). If another active Codex job holds the repo lock, it fails fast naming the blocking `jobId`—never force-delete another live job's lock.
-   - Pass `--worktree` to run Codex in an isolated Git worktree concurrently with other work in the same repository (bypasses the repo single-writer lock on both backends):
+5. **Single-writer safety, `--mode readonly`, & `--worktree` isolation**:
+   - By default, mutating `agy2codex start` jobs (`--mode yolo` / `--mode workspace`) acquire a repo-scoped single-writer lock (`~/.gemini/antigravity-cli/delegations/locks/`). If another active Codex job holds the repo lock, it fails fast naming the blocking `jobId`—never force-delete another live job's lock.
+   - **`--mode readonly` (lock-free read-only reviews/audits)**: Skips the repo single-writer lock on both `exec` and `app-server` (across `start`, `resume`, `finalize`, `cancel`, and `takeover`), so multiple concurrent read-only reviews can run on the main checkout with **zero `--worktree` overhead** and zero write-lock contention.
+   - Pass `--worktree` to run concurrent **mutating** Codex jobs in isolated Git worktrees on the same repository (bypasses the repo single-writer lock on both backends):
      - On `exec`: uses Codex CLI's `--worktree` checkout (discovered into `manifest.workDir`).
-     - On `app-server`: `agy2codex` creates a managed detached Git worktree under `<delegations_dir>/worktrees/<jobId>` (`isWorktree: true`, `managedWorktree: true`), leaves it intact on `done` so you can inspect/verify/merge `manifest.workDir`, and removes it **non-forcefully** on `agy2codex cleanup` (dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests so edits and commits are never lost).
+     - On `app-server`: `agy2codex` creates a managed detached Git worktree under `<delegations_dir>/worktrees/<jobId>` (`isWorktree: true`, `managedWorktree: true`) and leaves it intact on `done` so you can inspect/verify/merge `manifest.workDir`. Default `agy2codex cleanup` removes expired managed worktrees **non-forcefully** (dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests so edits and commits are never lost). Once you have audited, merged/applied, and verified edits from a managed worktree, immediately run `agy2codex cleanup --job <jobId> --worktree-only --force-worktree` to remove only the worktree and prune git metadata while keeping the manifest, logs, and `repeatedFileEdits` history intact (stamps `worktreeCleanedAt`; never touches active jobs).
 
 ## Parallel Planning & Swarm Concurrency Blueprint (Writing Plans for Codex)
 
@@ -74,14 +76,18 @@ Whenever you write an implementation plan (e.g., `PLAN-*.md` / dev spec) or orch
    - **Optional internal Codex `spawn_agent`**: For an indivisible large single module when outer concurrency is low (≤1–2 active Codex jobs), you may explicitly authorize Codex inside that spec to use its built-in `multi_agent_v2` `spawn_agent` tool with guardrails: **max 2–3 subagents, strictly disjoint files per subagent, no concurrent build/test lock contention, and unified final build/test verification by `/root`**.
 
 3. **Shard Large Reviews & Multi-Module Fixes When Practical**:
-   - For large multi-module Phases, prefer sharding independent reviews across **2–3 concurrent module/concern reviewers** (e.g., `Core/State`, `Sync/DB`, `UI/Interaction`) rather than bottlenecking on a single 30–40 min monolithic reviewer; for small single-module changes, a single reviewer is fine.
+   - For large multi-module Phases, prefer sharding independent read-only reviews across **2–3 concurrent `--mode readonly` module/concern reviewers** (e.g., `Core/State`, `Sync/DB`, `UI/Interaction`) directly on the main checkout — **zero `--worktree` overhead** and zero write-lock contention — rather than bottlenecking on a single 30–40 min monolithic reviewer; for small single-module changes, a single `--mode readonly` reviewer is fine.
    - When review findings (P0/P1) fall across disjoint modules, dispatch parallel fix jobs to the owning Tracks/worktrees instead of funneling everything serially through one worker.
 
 4. **Prefer 1 Swarm Worker per Parallel Track**:
    - Under `/swarm`, assigning **one dedicated Swarm worker per parallel Track** keeps context clean and makes concurrent progress clearly visible in the Swarm UI.
 
 5. **Output Quality First Is Non-Negotiable**:
-   - Speed comes from **parallelism (`--worktree` / Swarm fan-out / sharded reviews) and lossless tooling (`app-server`, `yield_time_ms`)** — **NEVER** from downgrading coding/fix/resume tasks to `--effort medium`. Every coding, UI/motion, performance, review, and follow-up fix Track defaults to `high` effort and propagates explicit user/coordinator effort directives verbatim across all Swarm workers.
+   - Speed comes from **parallelism (`--worktree` / `--mode readonly` / Swarm fan-out / sharded reviews) and lossless tooling (`app-server`, `yield_time_ms`)** — **NEVER** from downgrading coding/fix/resume tasks to `--effort medium`. Every coding, UI/motion, performance, review, and follow-up fix Track defaults to `high` effort and propagates explicit user/coordinator effort directives verbatim across all Swarm workers.
+
+6. **High-Concurrency Build & Benchmark Isolation**:
+   - Parallel `--worktree` tracks should run **functional/unit tests and incremental builds only**. **Timing-sensitive microbenchmarks and heavy load tests** must run serially in a quiet window after merge (concurrent builds distort benchmark latency and cause false failures).
+   - Cap concurrent heavy-compile worktrees (e.g., Swift, Gradle, C++, Rust) to roughly **3–4 per machine** to avoid CPU/IO thrashing.
 
 ## Workflow & Lossless Speed Discipline
 
@@ -89,18 +95,20 @@ Optimize wall-clock speed **without sacrificing output quality** (never lower re
 
 - **Lean review outputs**: For read-only code or design reviews, instruct Codex in the spec to report **ONLY net-new findings**, concrete `file:line` evidence, severity, and unverified items — never rewrite multi-thousand-word summaries every round.
 - **Scope checkpoints (~5–8 min / ~120k context)**: Treat ~5–8 minutes of active execution or ~120k context tokens as a checkpoint to split independent acceptance units cleanly. This prevents ~240k context bloat and slow context-compaction stalls. When a thread approaches compaction and the remaining tasks are independent, start a fresh thread with a short, crisp handoff instead of infinitely resuming one bloated thread.
-- **Default to concurrent `--worktree` for independent modules/phases**: Whenever work breaks into **2+ independent modules or phases with disjoint file sets** (e.g., Plan Tab vs Live Tab, frontend vs backend, separate UI cards) that do NOT depend on uncommitted edits from each other, **default to launching them concurrently with `--worktree`** (keeping `high` effort on each) instead of serializing Phase A → Phase B:
+- **Default to concurrent `--worktree` for independent mutating modules/phases (and `--mode readonly` for concurrent read-only reviews)**: Whenever mutating work breaks into **2+ independent modules or phases with disjoint file sets** (e.g., frontend vs backend, separate feature modules) that do NOT depend on uncommitted edits from each other, **default to launching them concurrently with `--worktree`** (keeping `high` effort on each, capped at ~3–4 heavy-compile worktrees per machine) instead of serializing Phase A → Phase B:
   ```bash
-  # Launch independent modules back-to-back in isolated worktrees (quality-first default: high effort)
+  # Launch independent mutating modules back-to-back in isolated worktrees (quality-first default: high effort)
   agy2codex start --repo /abs/path/to/repo --worktree --spec /tmp/spec-a.md --title "Module A"
   agy2codex start --repo /abs/path/to/repo --worktree --spec /tmp/spec-b.md --title "Module B"
-  # Wait for both in parallel (separate background tool calls), then audit each manifest.workDir,
-  # merge/apply patches back to the main checkout, run integrated verification, and prune via cleanup.
+  # Wait for both in parallel (separate background tool calls), audit each manifest.workDir,
+  # merge/apply patches back to the main checkout, verify, then immediately clean each managed worktree:
+  agy2codex cleanup --job <jobIdA> --job <jobIdB> --worktree-only --force-worktree
   ```
   **Do NOT use `--worktree`** when:
-  1. It is a single small task, quick bug fix, or read-only review (main checkout avoids extra checkout/build-cache overhead);
-  2. Phase B depends on Phase A's **uncommitted** edits (worktrees cut from `HEAD` and cannot see dirty main-checkout edits); or
-  3. Multiple concurrent jobs contend on a single un-isolated global runtime (e.g., one shared iOS Simulator or fixed dev port) unless tests are isolated or sequenced.
+  1. It is a single small task, quick bug fix, or **read-only review/audit** — for read-only reviews (single or sharded concurrently across modules), use `--mode readonly` directly on the main checkout for **zero `--worktree` overhead** and zero write-lock contention;
+  2. Phase B depends on Phase A's **uncommitted** edits (worktrees cut from `HEAD` and cannot see dirty main-checkout edits);
+  3. Multiple concurrent jobs contend on a single un-isolated global runtime (e.g., one shared iOS Simulator or fixed dev port) unless tests are isolated or sequenced; or
+  4. Running **timing-sensitive microbenchmarks or heavy load tests** (keep parallel `--worktree` runs to functional/unit tests and incremental builds only, and run benchmarks serially in a quiet window post-merge).
 - **Role fit**: Avoid burning 3–4 serial read-only review rounds on slow Codex when faster Antigravity agents can handle initial review passes. Reserve Codex for core implementation, tricky migrations/concurrency fixes, or a crisp final sign-off.
 - **Automatic quality-first contract (`developerInstructions` + footers)**: Under `app-server`, `agy2codex` sends `developerInstructions` on `thread/start` and `thread/resume` (and appends the contract to `exec` footers) anchoring: (a) worker role boundaries (`need_parent_input`, never talk to human directly), (b) output quality first — complete context reading and thorough edge-case verification over rushing, and (c) lossless tool latency (adequate `yield_time_ms` `60000`–`120000` for builds/tests instead of short `poll()` loops, and not spinning on broken throwaway `/tmp` scripts). You do not need to duplicate that boilerplate in every spec.
 
@@ -108,20 +116,22 @@ Optimize wall-clock speed **without sacrificing output quality** (never lower re
 
 Prevent patch-stacking loops and over-broad review blockers across both single-thread `resume` rounds and fresh cross-job iterations:
 
-1. **2-Round Circuit Breaker & Stop-on-Regression**:
-   - Monitor both per-job `manifest.round` AND cross-job **`repeatedFileEdits`** reported by `agy2codex wait` / `status` (which tracks files modified across `>= 2` recent modifying jobs in the same root session and repository, automatically spanning worktrees and skipping 0-file read-only jobs).
+1. **2-Round Circuit Breaker, Stop-on-Regression & No Fresh-Worker Bypass**:
+   - Monitor both per-job `manifest.round` AND cross-job **`repeatedFileEdits`** reported by `agy2codex wait` / `status` (which tracks files modified across `>= 3` recent modifying jobs in the same root session and repository by default, overridable via `AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD`, automatically spanning worktrees and skipping 0-file read-only jobs; `wait` also emits a concise single-line neutral notice to `stderr` when triggered while keeping `stdout` strict JSON).
+   - **Mandatory Swarm pass-through**: When a Swarm worker sees non-null `repeatedFileEdits`, it MUST include `repeatedFileEdits` verbatim in its report to the Coordinator — never silently drop it when summarizing "tests pass".
    - If the **same module/file fails review or verification for 2 consecutive rounds**, OR a **fix round introduces a new regression** in that module, **STOP** issuing incremental symptom patches.
-   - Pause and re-examine the module's **core invariants, single source of truth, and state/data flow** before delegating another edit — collapse redundant flags/persisted states rather than layering another workaround on top.
+   - **No fresh-worker bypass**: Never evade the 2-round circuit breaker by spawning a brand-new Swarm worker for R3/R4/R5+ on the same file; pause to re-examine the module's **core invariants, single source of truth, and state/data flow** (structural model consolidation, collapsing redundant flags/persisted states rather than layering another workaround on top) or escalate to the user.
 2. **Problem-and-Invariant Fix Specs (Never Prescriptive Micro-Patches)**:
    - When writing a fix spec for Codex (or handing a fix task to a Swarm worker), provide:
      1. The **concrete failing counterexample(s)** / reproduction trace;
      2. The **core invariants** and contract that must hold; and
      3. Explicit **permission to simplify or consolidate internal state/implementation** within the allowed scope.
    - **Do NOT** translate review findings into step-by-step ad-hoc micro-patches (e.g., prescribing specific boolean flags, extra persisted fields, or scattered guard branches) that force Codex to pile patches onto patches.
-3. **Calibrated Severity & Root-Cause Review Standard**:
+3. **Calibrated Severity, P0-Only Gate Remediation & Root-Cause Review Standard**:
    - For read-only code or design reviews, separate blocking defects from low-probability defense-in-depth items using a clear severity bar:
      - **`P0 Blocking`**: Main-path defects, or issues triggered by **1–2 realistic faults**, that cause data loss/corruption, crashes, security/isolation breaches, contract violations, or regressions of existing behavior.
      - **`P1 Non-Blocking (Tracked)`**: Defense-in-depth edge cases requiring **3+ rare or precisely-timed simultaneous faults**, or non-critical maintainability hardening — record for follow-up tracking, do **not** block gate sign-off.
+   - **P0-only Gate remediation**: During review-fix / gate closure rounds, fix **ONLY `P0 Blocking`** defects — **do NOT bundle `P1 Non-Blocking`** polish items into remediation rounds (P1s stay logged for separate follow-up), because mixing P1 tweaks into gate rounds expands churn and introduces new regressions.
    - **Structural Root-Cause Mandate**: Whenever multiple findings share an underlying design flaw (coupled state, split sources of truth, or accumulating ad-hoc flags), explicitly name the structural root cause and recommend consolidating the model instead of prescribing per-symptom patches.
 
 ## Standard Delegation Workflow
@@ -159,7 +169,7 @@ Write a self-contained spec (e.g. under your scratch directory or `/tmp/codex-sp
 - `<exact lint or smoke check command>`
 ```
 
-For **read-only code/design reviews**, use this compact Review Spec pattern (keeping the same `Allowed Files` / `Forbidden Actions` / `Deterministic Verification Commands` sections):
+For **read-only code/design reviews**, launch with **`--mode readonly`** (lock-free on the main checkout, zero `--worktree` overhead, safe for concurrent sharded module reviews) and use this compact Review Spec pattern (keeping the same `Allowed Files` / `Forbidden Actions` / `Deterministic Verification Commands` sections):
 
 ```markdown
 # Task: Read-Only Review — <Scope / Commit Range>
@@ -190,9 +200,13 @@ agy2codex start \
   [--disable-plugin <pluginId>] \
   [--model astra --effort high] \
   [--fast | --no-fast | --service-tier fast|priority|flex|standard|config] \
-  [--mode yolo|workspace] \
+  [--mode yolo|workspace|readonly] \
   [--worktree] \
   [--image /abs/path/to/mockup.png]
+
+# Sharded read-only reviews run concurrently on the main checkout with --mode readonly (lock-free, zero --worktree overhead)
+agy2codex start --repo /abs/path/to/repo --mode readonly --spec /abs/path/to/review-a.md --title "Audit module A"
+agy2codex start --repo /abs/path/to/repo --mode readonly --spec /abs/path/to/review-b.md --title "Audit module B"
 
 # 2. Wait for terminal state (recommended: --timeout 1800; CLI default remains 600)
 #    Optional --heartbeat <sec> writes compact single-line progress to stderr ONLY while stdout stays a single JSON object.
@@ -200,7 +214,7 @@ agy2codex wait <jobId> --timeout 1800 --heartbeat 60
 ```
 
 - `start` returns fast (~1–5s) with `{jobId, harness, backend, state, childThreadId, childPid, repoRoot, workDir, isWorktree, managedWorktree, manifestPath, jobDir}` once Codex reports the thread started (for `--worktree`, `workDir` resolves to the created checkout while `repoRoot` stays the main repository).
-- `wait` blocks cleanly until the job reaches a terminal state (`done`, `need_parent_input`, `blocked`, `failed`, `human_takeover`, `cancelled`), returning combined manifest + parsed `result` + `gitDiffStat` + `repeatedFileEdits` JSON on `stdout` (when Codex exits cleanly and commits a schema-valid `{"status": "failed", ...}` payload matching `committedResultRunId == runId`, `wait` returns that structured `result` object; for uncommitted execution failures—process crash, non-zero exit, `turn.failed`, or missing/invalid/unmatched result—and external stops `cancelled` / `human_takeover`, `wait` returns `result: null` and never leaks a rejected or stale `done` payload; `repeatedFileEdits` is `null` unless one or more files modified by this job also appeared in recent modifying jobs in the same root session and repo, default threshold `2`, overridable via `AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD`):
+- `wait` blocks cleanly until the job reaches a terminal state (`done`, `need_parent_input`, `blocked`, `failed`, `human_takeover`, `cancelled`), returning combined manifest + parsed `result` + `gitDiffStat` + `repeatedFileEdits` JSON on `stdout` (when Codex exits cleanly and commits a schema-valid `{"status": "failed", ...}` payload matching `committedResultRunId == runId`, `wait` returns that structured `result` object; for uncommitted execution failures—process crash, non-zero exit, `turn.failed`, or missing/invalid/unmatched result—and external stops `cancelled` / `human_takeover`, `wait` returns `result: null` and never leaks a rejected or stale `done` payload; `repeatedFileEdits` is `null` unless one or more files modified by this job also appeared in recent modifying jobs in the same root session and repo, default threshold `3`, overridable via `AGY2CODEX_REPEATED_FILE_EDITS_THRESHOLD`; when triggered, `wait` also emits a concise single-line neutral notice to `stderr` ONLY while keeping `stdout` a single JSON object):
   - Exit code `0`: `done`, `need_parent_input`, or `human_takeover` (normal control-flow handoffs).
   - Exit code `1` / `2` / `3`: `failed` / `blocked` / `cancelled`.
   - Exit code `124`: **Wait window expired only — the Codex job is still running!** Do NOT panic or cancel; simply run `agy2codex wait <jobId> --timeout 1800` again. Make sure your outer tool notification timeout covers `--timeout`.
@@ -228,7 +242,7 @@ When `wait` returns `state: "need_parent_input"`:
    agy2codex wait <jobId> --timeout 1800
    ```
    - For long follow-ups or follow-up specs, use `--spec <path>` or `--message-file <path>` (`--spec` is an alias for `--message-file`; they are mutually exclusive with each other, and either can be combined with inline `--message`).
-   - `resume` automatically inherits the job's `backend` (`exec` or `app-server`), previous model/effort/tier, and `disabledPluginIds`; you may optionally attach `--image` or override `--model`/`--effort`/`--fast`/`--no-fast`/`--service-tier`, or (under `app-server` only) pass `--disable-plugin` / `--clear-disabled-plugins` (`disabledPluginIds: []`).
+   - `resume` automatically inherits the job's `backend` (`exec` or `app-server`), `mode` (`yolo`, `workspace`, or `readonly`), previous model/effort/tier, and `disabledPluginIds`; you may optionally attach `--image` or override `--model`/`--effort`/`--fast`/`--no-fast`/`--service-tier`, or (under `app-server` only) pass `--disable-plugin` / `--clear-disabled-plugins` (`disabledPluginIds: []`).
 3. **Escalate to the human user ONLY when**:
    - The decision involves a genuine **product/UX trade-off** or ambiguous user requirement not settled by existing code/docs;
    - The next step requires a **destructive or irreversible action** outside the agreed spec; or
@@ -249,7 +263,12 @@ When `wait` or `status` reports `state: "human_takeover"`:
 Never accept Codex's `status: "done"` on faith. Before reporting completion to the user, you MUST:
 1. Inspect `gitDiffStat` and `gitStatus` from `wait` output AND run `git -C <manifest.workDir> status` and `git -C <manifest.workDir> diff <baseCommit>` to audit scope, code quality, and unintended edits (note: when `--worktree` was used, all edits live in `manifest.workDir`, not the main `manifest.repoRoot` checkout!).
 2. Run deterministic verification commands yourself inside `manifest.workDir` (build, typecheck, unit/integration tests, or UI/browser check if UI changed).
-3. If verification fails or scope drifted: either fix small issues directly or send a concrete fix list back with `agy2codex resume <jobId> --message "..."` (respecting the 3-round escalation cap).
+3. If verification fails or scope drifted: either fix small issues directly or send a concrete fix list back with `agy2codex resume <jobId> --message "..."` (respecting the 2-round circuit breaker and 3-round escalation cap; during gate closure rounds, remediate ONLY `P0 Blocking` defects).
+4. **Mandatory post-merge worktree cleanup (`--worktree` jobs)**: Once edits from a managed worktree are audited, merged/applied to the main checkout, and verified (never run before merging!), immediately run:
+   ```bash
+   agy2codex cleanup --job <jobId> --worktree-only --force-worktree
+   ```
+   This deletes the managed worktree (preventing multi-GB build-cache buildup on disk) and prunes git worktree metadata while keeping the manifest, logs, and `repeatedFileEdits` history intact (stamps `worktreeCleanedAt`; never touches active jobs).
 
 ## Lifecycle Utilities
 
@@ -260,11 +279,12 @@ Never accept Codex's `status: "done"` on faith. Before reporting completion to t
 - `agy2codex steer <jobId> (--message ... | --message-file ... | --spec ...) [--image ...]`: Inject mid-flight `turn/steer` input into an active `app-server` turn.
 - `agy2codex cancel <jobId>`: Immediately write protected `cancelled` state to fence against races, stop Codex cleanly (`turn/interrupt` on `app-server` before signal fallback), and verify `childStopped` before releasing the repo lock (if unconfirmed, keep the lock and verify on retry).
 - `agy2codex takeover <jobId> [--exec]`: Immediately write protected `human_takeover` state to fence against races, stop Codex cleanly without waking a retry loop, and verify `childStopped` before releasing the repo lock or launching `--exec` into `codex resume --all --include-non-interactive <childThreadId>` (if unconfirmed, keep the lock and verify on retry).
-- `agy2codex cleanup [--max-age-hours 24] [--dry-run]`: Prune old finished manifests, job artifacts, stale locks, and expired `app-server` managed worktrees **non-forcefully** (dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests so edits and commits are never lost).
+- `agy2codex cleanup [--max-age-hours 24] [--job <jobId> ...] [--worktree-only] [--force-worktree] [--dry-run]`: Prune finished manifests, job artifacts, stale locks, and `app-server` managed worktrees. Default mode is **non-forceful** (dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests so edits and commits are never lost). Pass repeatable `--job <jobId>` to target specific finished job(s) immediately (bypassing `--max-age-hours`), `--worktree-only` to remove and unregister only the removed managed worktree(s) cleanly while keeping manifests/logs/`repeatedFileEdits` and preserved sibling refs intact (stamps `worktreeCleanedAt`), and `--force-worktree` as an explicit opt-in to remove dirty/locked/detached worktrees after changes are merged/verified (runs repo-wide `git worktree prune`, and cleans orphan worktrees without manifests during full cleanup). Active (`starting`/`running`), live-PID, or remote-unconfirmed-stop jobs are **never** touched, even with `--job` or `--force-worktree`.
 
 ## AGY Swarm Discipline
 
 When running inside an AGY Swarm:
-- **Workspace isolation is mandatory**: Any Swarm Worker that delegates to Codex MUST have been spawned with `workspace: "share"` (or `"branch"`), OR pass `--worktree` to `agy2codex start`, so Codex edits never collide with other workers or the coordinator's working tree.
+- **Workspace isolation for writes; `--mode readonly` for reviews**: Any Swarm Worker delegating **mutating** work to Codex MUST run in its own `workspace: "share"` (or `"branch"`), OR pass `--worktree` to `agy2codex start`, so Codex edits never collide with other workers or the coordinator's working tree. Pure read-only reviewers/auditors should use `--mode readonly` directly on the main checkout (lock-free, zero `--worktree` overhead).
+- **Mandatory `repeatedFileEdits` pass-through & no fresh-worker bypass**: Any Swarm Worker that sees non-null `repeatedFileEdits` from `wait` or `status` MUST include it verbatim in its report to the Coordinator (never silently drop it behind "tests pass"), and must never evade the 2-round circuit breaker by spawning a fresh worker for R3/R4/R5+ on the same file.
 - **Maximum depth = 2 layers**: Allow `Coordinator -> Codex` or `Coordinator -> Swarm Worker -> Codex`. Never chain deeper (`Worker -> Sub-worker -> Codex`).
 - **No pass-through relays**: The agent invoking `agy2codex` MUST write the concrete spec, triage `need_parent_input`, and perform post-`done` `git diff` + test verification itself—never act as a dumb message forwarder.
