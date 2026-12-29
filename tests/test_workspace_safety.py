@@ -355,6 +355,21 @@ class TestLiveness(unittest.TestCase):
 
 
 class TestWriterReader(CheckoutCase):
+    def test_gate_a1_missing_occupancy_key_blocks_reacquisition(self):
+        for key in ("writer", "readers", "takeover", "quarantine", "deleteReservation"):
+            with self.subTest(key=key):
+                raw = self.seed(writer=self.writer).to_dict()
+                del raw[key]
+                common.atomic_write_json(self.path, raw)
+                with self.assertRaises(ws.CorruptCheckoutLockError):
+                    ws.acquire_checkout_writer(*self.args, common.WriterHolder("other"), liveness_checker=dead)
+
+    def test_gate_a7_readonly_takeover_requires_exclusive_access(self):
+        self.seed(writer=self.writer)
+        self.assert_busy("active_writer", ws.transition_writer_to_takeover,
+                         job_id="r", kind="manual", epoch="e", readonly=True,
+                         liveness_checker=lambda _: "alive")
+
     def test_writer_same_run_and_recovery_while_readers_remain(self):
         ws.register_checkout_reader(*self.args, self.reader)
         state = ws.acquire_checkout_writer(*self.args, self.writer)
@@ -378,8 +393,7 @@ class TestWriterReader(CheckoutCase):
         self.assertEqual(state.readers, {"r": self.reader})
 
     def test_update_and_release_match_all_fences_and_preserve_others(self):
-        state = self.seed(writer=self.writer, readers={"r": self.reader}, takeover=self.manual,
-                          quarantine=self.quarantine, delete_reservation=self.reservation)
+        state = self.seed(writer=self.writer, readers={"r": self.reader})
         update = mock.Mock(side_effect=lambda w: replace(w, child_pid=7))
         for job, num, run in (("x", 2, "run"), ("w", 1, "run"), ("w", 2, "other")):
             kwargs = dict(expected_round=num, expected_run_id=run)
@@ -434,14 +448,13 @@ class TestWriterReader(CheckoutCase):
         self.assertEqual([job for job in jobs if job is not None], [self.inspect().writer.job_id])
 
     def test_registration_preserves_quarantine_and_takeover(self):
-        state = self.seed(takeover=self.manual, quarantine=self.quarantine)
-        updated = ws.register_checkout_reader(*self.args, self.reader, liveness_checker=dead)
-        self.assertEqual(updated, replace(state, readers={"r": self.reader}))
-        ws.unregister_checkout_reader(*self.args, "r")
-        self.assertEqual(self.inspect(), state)
+        for exclusive in (dict(takeover=self.manual), dict(quarantine=self.quarantine)):
+            state = self.seed(**exclusive)
+            updated = ws.register_checkout_reader(*self.args, self.reader, liveness_checker=dead)
+            self.assertEqual(updated, replace(state, readers={"r": self.reader}))
+            ws.unregister_checkout_reader(*self.args, "r")
+            self.assertEqual(self.inspect(), state)
 
-
-class TestTakeoverAndQuarantine(CheckoutCase):
     def test_writer_conversion_is_one_commit_under_both_locks(self):
         for action, key in (
             (lambda: ws.transition_writer_to_takeover(
@@ -555,10 +568,11 @@ class TestTakeoverAndQuarantine(CheckoutCase):
 
     def test_quarantine_barriers_and_explicit_clear(self):
         self.seed(takeover=self.manual, readers={"r": self.reader})
-        state = ws.set_checkout_quarantine(*self.args, job_id="w", reason="uncertain")
-        self.assertEqual(state.takeover, self.manual)
-        self.assertEqual(state.readers["r"], self.reader)
+        self.assert_busy("active_takeover", ws.set_checkout_quarantine, job_id="w", reason="uncertain")
         ws.handback_takeover(*self.args, job_id="w")
+        state = ws.set_checkout_quarantine(*self.args, job_id="w", reason="uncertain")
+        self.assertIsNone(state.takeover)
+        self.assertEqual(state.readers["r"], self.reader)
         ws.unregister_checkout_reader(*self.args, "r")
         self.assert_busy("quarantined", ws.acquire_checkout_writer, self.writer, force=True,
                          liveness_checker=dead)
@@ -579,7 +593,7 @@ class TestTakeoverAndQuarantine(CheckoutCase):
 class TestDeletion(CheckoutCase):
     def test_atomic_prune_only_when_all_proven_dead(self):
         other = replace(self.reader, job_id="other")
-        before = self.seed(writer=self.writer, takeover=self.exe, readers={"r": self.reader, "other": other})
+        before = self.seed(writer=self.writer, readers={"r": self.reader, "other": other})
         for holder, reason in ((self.writer, "active_writer"), (other, "active_readers")):
             for result in ("alive", "unknown", False, "unexpected"):
                 exc = self.assert_busy(reason, ws.reserve_checkout_deletion, job_id="d",
@@ -625,6 +639,15 @@ class TestRepair(CheckoutCase):
 
     def repair(self, **kwargs):
         return ws.repair_corrupt_checkout_lock(*self.args, **kwargs)
+
+    def test_gate_a5_unrelated_and_historical_null_proof(self):
+        for m in (dict(self.done, physicalStopProven=None),
+                  dict(self.done, workDir=str(self.root / "other"), childPid=False)):
+            with self.subTest(m=m):
+                common.atomic_write_json(self.manifest, m)
+                self.assertTrue(self.repair(dry_run=True)["ok"])
+        common.atomic_write_json(self.manifest, dict(self.done, abandoned=True, physicalStopProven=None))
+        self.assertFalse(self.repair()["ok"])
 
     def test_default_scan_rejects_corrupt_unreadable_or_incomplete_manifest(self):
         for raw in (b"{", b"{}", b"[]", b"\xff", b'{"jobId":"job","state":"done"}',

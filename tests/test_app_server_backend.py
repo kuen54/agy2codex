@@ -964,6 +964,8 @@ MOCK_CODEX_SCRIPT = textwrap.dedent(
                 del thread["turns"]
             elif scenario == "fork_empty":
                 thread["turns"] = []
+            if scenario == "fork_partial" and thread["id"] == "child":
+                thread["turns"] = history[1:]
             send({"id": req_id, "result": {"thread": thread}})
             continue
 
@@ -1566,12 +1568,31 @@ class TestReceipts(unittest.TestCase):
         self.assertEqual(store.begin_or_replay("x", "steer", "hash").kind, "corrupt_receipt")
         self.assertTrue(path.is_dir())
 
+    def test_gate_b4_completed_identity_must_match(self):
+        self.store.begin_or_replay("id", "start", "hash")
+        self.store.mark_dispatched("id", job_id="gate")
+        saved = self.store.complete_receipt("id", exit_code=0, response={"jobId": "gate"})
+        for wrong in (None, "other"):
+            common.atomic_write_json(self.store.receipt_path("id"), dict(saved, jobId=wrong))
+            self.assertEqual(self.store.begin_or_replay("id", "start", "hash").kind, "corrupt_receipt")
+
+    def test_gate_b4_lock_held_recheck_creator_and_manifest(self):
+        for rid in ("creator", "active"):
+            self.store.begin_or_replay(rid, "start", "hash")
+            self.store.mark_dispatched(rid, job_id=rid)
+            saved = self.store.complete_receipt(rid, exit_code=0, response={"jobId": rid})
+        common.atomic_write_json(self.store.receipt_path("active"), dict(saved, creatorPid=99999999))
+        common.atomic_write_json(self.root / "active.json", dict(jobId="active", state="running"))
+        report = self.store.prune_expired_receipts(0, [])
+        self.assertCountEqual(report["preserved"], ["creator", "active"])
+
     def test_prune_protects_active_and_corrupt_at_zero(self):
         store = self.store
         for rid in ("active", "expired", "bad"):
             store.begin_or_replay(rid, "resume", "hash")
         store.mark_dispatched("active", job_id="keep")
-        store.complete_receipt("expired", exit_code=0, response={})
+        expired = store.complete_receipt("expired", exit_code=0, response={})
+        common.atomic_write_json(store.receipt_path("expired"), dict(expired, creatorPid=99999999))
         store.receipt_path("bad").write_text("{}")
         (store.directory / ".temp.json").write_text("{}")
         now = common.now_utc() + timedelta(seconds=10)
@@ -1633,7 +1654,7 @@ class TestV2Helpers(unittest.TestCase):
                 client.thread_fork("src", exclude_turns=False)
         self.assertFalse(client.request.call_args.args[1]["excludeTurns"])
         for msg in ("unknown method", "method not found", "Unrecognized method",
-                    "unsupported method", "unknown variant thread/inject_items"):
+                    "unsupported method", "unknown method thread/inject_items"):
             self.assertTrue(asb.is_confirmed_unknown_method_error(asb.AppServerRpcError(-32600, msg)))
         for exc in (asb.AppServerTimeoutError("unknown method"), asb.AppServerTransportError(),
                     asb.AppServerRpcError(-32600, "thread not found"),
@@ -2501,6 +2522,57 @@ class TestStdioAppServerIntegration(unittest.TestCase):
     def _v2_rpcs(self, start=0):
         return [r for r in self._read_records()[start:] if r["kind"] == "rpc"]
 
+    def test_gate_c1_approval_never_opens_on_registration_failure(self):
+        scopes = []
+        original = asb.AppServerClient.set_approval_scope
+        def record(client, thread, turn):
+            if turn:
+                scopes.append((thread, turn))
+            return original(client, thread, turn)
+        with mock.patch.object(asb.AppServerClient, "set_approval_scope", record):
+            result = asb.run_app_server_round(
+                self._v2_config("interrupt_me"), on_turn_started=mock.Mock(side_effect=OSError("fenced")))
+        self.assertEqual(result.turn_status, "failed")
+        self.assertIn("turn/interrupt", [r["method"] for r in self._v2_rpcs()])
+        self.assertFalse(scopes)
+
+    def test_gate_c2_reconciliation_reads_current_turn_before_close(self):
+        paths, responses = [], []
+        caller = threading.current_thread()
+
+        def steer(*_):
+            if threading.current_thread() is caller and not responses:
+                responses.append(asb.send_control_command(paths[0], {
+                    "cmd": "steer", "message": "more", "clientId": "cid",
+                }))
+
+        items = [dict(type="userMessage", id="current", clientId="cid")]
+        thread = dict(id="thr_mock_001", turns=[
+            dict(id="other", items=[dict(items[0], id="wrong")]),
+            dict(id="turn_mock_001", items=items),
+        ])
+        with mock.patch.object(asb.AppServerClient, "thread_read", return_value={"thread": thread}) as read:
+            result = asb.run_app_server_round(self._v2_config("delivery_legacy"),
+                on_control_socket_ready=lambda path, _: paths.append(path),
+                on_progress=steer)
+        self.assertTrue(responses[0]["ok"])
+        read.assert_called_once()
+        self.assertEqual(result.steer_receipts[0]["observedItemId"], "current")
+        self.assertEqual(result.steer_receipts[0]["observationOutcome"], "delivered")
+
+    def test_gate_c3_truncated_child_history_is_unknown(self):
+        cfg = self._v2_config("fork_partial", session_op="fork", fork_source_thread_id="source")
+        result = asb.run_app_server_round(cfg)
+        self.assertTrue(result.ok, result.error_message)
+        self.assertIsNone(result.pre_submit_turn_ids)
+        self.assertEqual([r["params"]["threadId"] for r in self._v2_rpcs()
+                          if r["method"] == "thread/read"], ["source", "child"])
+
+    def test_gate_c4_invalid_variant_is_never_method_rejection(self):
+        for message in ("invalid request: unknown variant output_text, expected input_text",
+                        "unknown variant thread/inject_items", "parameter error: unknown method"):
+            self.assertFalse(asb.is_confirmed_unknown_method_error(asb.AppServerRpcError(-32600, message)))
+
     def test_v2_steer_wire_outcomes_and_shutdown_order(self):
         cases = [
             ("ordered", "acked", "delivered"),
@@ -2553,9 +2625,9 @@ class TestStdioAppServerIntegration(unittest.TestCase):
                      mock.patch.object(asb.NotificationNormalizer, "close", close_normalizer):
                     result = asb.run_app_server_round(
                         cfg, on_control_socket_ready=lambda sp, stat: paths.append(sp),
-                        on_turn_started=steer,
+                        on_turn_ready=steer,
                     )
-                self.assertEqual(order, ["stop", "handler", "joined", "client", "normalizer"])
+                self.assertEqual(order, ["stop", "handler", "joined", "normalizer", "client"])
                 self.assertEqual(len(replies), 1, result.error_message)
                 reply = replies[0]
                 self.assertEqual(reply["ok"], rpc == "acked")
@@ -2657,7 +2729,7 @@ class TestStdioAppServerIntegration(unittest.TestCase):
                     "cmd": cmd, "runId": "test", "waitTimeout": 0, "message": "hello",
                 }))
         asb.run_app_server_round(cfg, on_control_socket_started=lambda sp, _: paths.append(sp),
-                                 on_turn_started=on_turn)
+                                 on_turn_ready=on_turn)
         self.assertTrue(replies[0]["ok"])
         self.assertEqual(replies[1]["code"], "turn_interrupting")
         self.assertNotIn("turn/steer", [r["method"] for r in self._v2_rpcs()])
@@ -2688,7 +2760,7 @@ class TestStdioAppServerIntegration(unittest.TestCase):
                 )
                 result = asb.run_app_server_round(cfg)
                 rpcs = self._v2_rpcs(start)[2:]
-                fallback = case in ("unknown", "variant")
+                fallback = case == "unknown"
                 submitted = fallback or case == "ok"
                 self.assertEqual([r["method"] for r in rpcs],
                                  ["thread/start", "thread/inject_items"] + (["turn/start"] if submitted else []))
@@ -2746,7 +2818,7 @@ class TestStdioAppServerIntegration(unittest.TestCase):
                 self.assertIsNone(result.round_token_usage)
                 known = scenario in ("fork_ok", "fork_read")
                 self.assertEqual(result.pre_submit_turn_ids, ["a", "b"] if known else None)
-                expected = ["thread/read", "thread/fork"] + (["thread/read"] if scenario != "fork_ok" else [])
+                expected = ["thread/read", "thread/fork", "thread/read"]
                 self.assertEqual(captured, [("child", ("a", "b") if known else None,
                                              ["initialize", "initialized"] + expected)])
                 rpcs = self._v2_rpcs(start)[2:]
@@ -5374,7 +5446,7 @@ class TestManagedGitWorktree(unittest.TestCase):
             # force=True falls back to bounded rmtree + git worktree prune cleanly
             with mock.patch.object(subprocess, "run", side_effect=_fail_wt_remove):
                 ok_f, reason_f = asb.remove_managed_worktree(
-                    self.repo, self.delegations_dir, "cdx-force-fallback", wt_path, force=True
+                    self.repo, self.delegations_dir, "cdx-force-fallback", wt_path, force=True, prune_repo=True
                 )
             self.assertTrue(ok_f, reason_f)
             self.assertEqual(reason_f, "removed")
@@ -5581,7 +5653,7 @@ class TestManagedGitWorktree(unittest.TestCase):
         try:
             with mock.patch.object(subprocess, "run", side_effect=_fail_wt_remove):
                 ok, reason = asb.remove_managed_worktree(
-                    self.repo, self.delegations_dir, "cdx-p02-perms", wt_path, force=True
+                    self.repo, self.delegations_dir, "cdx-p02-perms", wt_path, force=True, prune_repo=True
                 )
             self.assertTrue(ok, reason)
             self.assertEqual(reason, "removed")

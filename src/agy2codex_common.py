@@ -356,7 +356,7 @@ def compute_file_sha256(path: Path) -> str:
 class ResultVerification:
     integrity: Literal[
         "ok", "missing", "io_error", "decode_error", "digest_mismatch",
-        "schema_invalid", "status_mismatch",
+        "schema_invalid", "status_mismatch", "error",
     ]
     payload: Optional[Dict[str, Any]] = None
     sha256: Optional[str] = None
@@ -666,6 +666,10 @@ class CheckoutState:
         ):
             if value is not None and not isinstance(value, cls):
                 raise ValueError(f"{key} must be a {cls.__name__} or null")
+        if sum(x is not None for x in (
+            self.writer, self.takeover, self.quarantine, self.delete_reservation
+        )) > 1:
+            raise ValueError("Conflicting exclusive checkout holders")
         if not isinstance(self.readers, dict):
             raise ValueError("readers must be an object")
         for job_id, reader in self.readers.items():
@@ -711,7 +715,7 @@ def _upgrade_legacy_lock(raw: Dict[str, Any]) -> CheckoutState:
 
 def _parse_checkout_v2(raw: Dict[str, Any]) -> CheckoutState:
     allowed = {_camel(f.name) for f in fields(CheckoutState)}
-    if raw.keys() - allowed:
+    if raw.keys() != allowed:
         raise ValueError("Unexpected checkout state keys")
     _require_text("checkoutRealpath", raw.get("checkoutRealpath"))
     if not isinstance(raw.get("readers"), dict):
@@ -790,6 +794,99 @@ class RoundCommitRecord(_JsonRecord):
             if not isinstance(self.usage, dict):
                 raise ValueError("usage must be an object or null")
             object.__setattr__(self, "usage", deepcopy(self.usage))
+
+
+def has_pending_stop(manifest: Optional[Dict[str, Any]]) -> bool:
+    """Return True if an earlier cancel/takeover failed to confirm stoppage for the current runId."""
+    if not isinstance(manifest, dict):
+        return False
+    if manifest.get("abandoned") and manifest.get("physicalStopProven") is not True:
+        return True
+    if not manifest.get("stopPending"):
+        return False
+    sp_run_id = manifest.get("stopPendingRunId")
+    cur_run_id = manifest.get("runId")
+    if cur_run_id is not None:
+        return sp_run_id == cur_run_id
+    return sp_run_id is None
+
+
+def manifest_protected(m: Dict[str, Any]) -> bool:
+    return bool(m.get("state") not in TERMINAL_STATES or m.get("state") == "human_takeover"
+                or has_pending_stop(m) or m.get("takeover") or m.get("quarantined")
+                or m.get("takeoverPending") or m.get("remoteTurnConfirmedTerminal") is False
+                or m.get("remoteTurnSubmitUncertain"))
+
+
+def legacy_results(m: Mapping[str, Any]) -> bool:
+    return _is_int(m.get("schemaVersion", 1)) and m.get("schemaVersion", 1) == 1 and not any(k in m for k in (
+        "runId", "committedResultRunId", "resultSchemaVersion", "committedResultSha256",
+        "committedRounds", "checkoutRealpath", "steerReceipts", "handoffFromJobId",
+    ))
+
+
+def verify_legacy_result(directory: Path, m: Mapping[str, Any]) -> ResultVerification:
+    """Only an unfenced v1 result mirrored by result.json has legacy authority."""
+    path = m.get("resultPath")
+    number = m.get("round", 1)
+    state = m.get("state")
+    if (legacy_results(m) and state in VALID_RESULT_STATUSES and _is_int(number) and number > 0
+            and isinstance(path, str) and Path(path) in (directory / "result.json", directory / f"round-{number}-result.json")
+            and not Path(path).is_symlink() and not os.path.lexists(round_record_path(directory, number))):
+        stored = verify_committed_result_bytes(Path(path), expected_schema_version=1, expected_status=state)
+        if stored.integrity == "ok":
+            latest = verify_committed_result_bytes(directory / "result.json", expected_schema_version=1,
+                                                   expected_status=state)
+            if stored.payload == latest.payload:
+                return stored
+    return ResultVerification("error", error="Unverified legacy result")
+
+
+def round_binding(record: RoundCommitRecord) -> Dict[str, Any]:
+    return dict(round=record.round, runId=record.run_id, state=record.state,
+                schemaVersion=record.schema_version, resultPath=record.result_path,
+                resultSha256=record.result_sha256)
+
+
+def verify_indexed_round(directory: Path, manifest: Mapping[str, Any], number: int,
+                         record: RoundCommitRecord) -> ResultVerification:
+    """A record is prepared data. Only its exact manifest binding publishes it."""
+    expected = f"round-{number}-result.json"
+    index = manifest.get("committedRounds")
+    entry = index.get(str(number)) if isinstance(index, dict) else None
+    if (not record.committed or record.round != number or record.result_path != expected
+            or entry != round_binding(record) or type(entry["round"]) is not int
+            or type(entry["schemaVersion"]) is not int or (directory / expected).is_symlink()):
+        return ResultVerification("error", error="Missing or inconsistent round commit")
+    return verify_committed_result_bytes(
+        directory / expected, expected_sha256=record.result_sha256,
+        expected_schema_version=record.schema_version, expected_status=record.state,
+    )
+
+
+def verify_current_result(directory: Path, m: Mapping[str, Any]) -> ResultVerification:
+    n = m.get("round")
+    digest = m.get("committedResultSha256")
+    if (not _is_int(n) or n < 1 or not m.get("runId") or m.get("committedResultRunId") != m["runId"]
+            or not _is_int(m.get("resultSchemaVersion")) or m["resultSchemaVersion"] != 2
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        return ResultVerification("error", error="Invalid result commit metadata")
+    path = directory / f"round-{n}-result.json"
+    if m.get("resultPath") != str(path):
+        return ResultVerification("io_error", error="Unexpected result path")
+    try:
+        record = RoundCommitRecord.from_dict(read_json_typed(round_record_path(directory, n)).data)
+    except (ValueError, RecursionError):
+        return ResultVerification("error", error="Invalid round record")
+    verified = verify_indexed_round(directory, m, n, record)
+    if (record.schema_version != 2 or m["runId"] != record.run_id
+            or digest != record.result_sha256):
+        return ResultVerification("error", error="Result metadata differs from committed round")
+    if m.get("state") != record.state:
+        return ResultVerification("status_mismatch", error="Result status differs from manifest")
+    if verified.integrity == "digest_mismatch":
+        return ResultVerification("error", error=verified.error)
+    return verified
 
 
 def round_record_path(job_dir: Path, round_num: int) -> Path:

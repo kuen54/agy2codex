@@ -172,19 +172,11 @@ def is_confirmed_unknown_method_error(exc: BaseException) -> bool:
         return True
     if exc.code != -32600:
         return False
-    message = str(exc.message or "").lower()
-    if any(marker in message for marker in ("invalid params", "invalid parameters", "active writer")):
-        return False
-    if any(marker in message for marker in (
-        "unknown method", "method not found", "unrecognized method", "unsupported method",
-    )):
-        return True
-    # A nested enum (e.g. an invalid message role) is not a method rejection.
-    if "unknown variant" not in message:
-        return False
-    variant = message.partition("unknown variant")[2].strip(" :`'\"")
-    return (not variant or "/" in variant.split()[0]
-            or any(word in message for word in ("request", "method", "initialize")))
+    message = str(exc.message or "").lower().strip()
+    return bool(re.fullmatch(
+        r"(?:invalid request:\s*)?(?:unknown method|method not found|unrecognized method|unsupported method)"
+        r"(?:(?:\s*:\s*|\s+)[`'\" ]*thread/inject_items[`'\" ]*)?[.!]?", message
+    ))
 
 
 def _required_text(value: Any, name: str) -> str:
@@ -627,6 +619,7 @@ class AppServerClient:
         self._closed = False
         self._stop_event = threading.Event()
         self._eof_event = threading.Event()
+        self._reader_drained = threading.Event()
         self._eof_error: Optional[Exception] = None
         self._callback_error: Optional[Exception] = None
 
@@ -682,6 +675,7 @@ class AppServerClient:
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
                         stderr=stderr_target,
+                        start_new_session=True,
                         bufsize=0,
                     )
 
@@ -1275,18 +1269,10 @@ class AppServerClient:
         if validated_plugins is not None:
             params["disabledPluginIds"] = validated_plugins
 
-        def _bind_turn_scope(resp_obj: Any) -> None:
-            if isinstance(resp_obj, dict):
-                turn_obj = resp_obj.get("turn")
-                tid_val = turn_obj.get("id") if isinstance(turn_obj, dict) else None
-                if isinstance(tid_val, str) and tid_val.strip():
-                    self.set_approval_scope(thread_id, tid_val.strip())
-
         resp = self.request(
             "turn/start",
             params,
             timeout=timeout,
-            _on_result=_bind_turn_scope,
             _send_wrapper=_send_wrapper,
             _write_timeout=_write_timeout,
         )
@@ -1384,6 +1370,13 @@ class AppServerClient:
 
     # -- Reader loop & teardown --
 
+    def drain_notifications(self, timeout: float = 1.0) -> None:
+        """Wake the reader and wait until it finishes all currently readable lines."""
+        self._reader_drained.clear()
+        if not self._eof_event.is_set():
+            self._signal_read_wakeup()
+            self._reader_drained.wait(timeout)
+
     def _iter_raw_lines(self) -> Any:
         buf = bytearray()
         while not self._stop_event.is_set():
@@ -1417,7 +1410,14 @@ class AppServerClient:
             if not rlist:
                 continue
             if rfd not in rlist:
-                # Wakeup fired (stop or broken transport)
+                # Leave the wake byte pending while rfd is readable. Reaching
+                # here means callbacks for the previous batch have also returned.
+                if wake_r is not None:
+                    try:
+                        os.read(wake_r, 4096)
+                    except OSError:
+                        pass
+                    self._reader_drained.set()
                 if self._stop_event.is_set() or self._eof_event.is_set():
                     break
                 continue
@@ -1476,6 +1476,7 @@ class AppServerClient:
             if self._eof_error is None:
                 self._eof_error = eof_exc
             self._eof_event.set()
+            self._reader_drained.set()
             # Wake every pending request immediately so callers never wait until timeout
             err_to_report = self._eof_error or AppServerTransportError(
                 "App-server closed connection (EOF)"
@@ -3882,6 +3883,7 @@ def validate_managed_worktree_path(
     job_id: str,
     worktree_path: Union[str, Path],
     *,
+    repo_common_dir: Optional[Union[str, Path]] = None,
     timeout: float = 10.0,
 ) -> Tuple[bool, str]:
     """Verify a managed worktree path is symlink-free, registered, and belongs to `repo_root`.
@@ -3906,16 +3908,16 @@ def validate_managed_worktree_path(
     if not expected_wt.is_dir():
         return False, "worktree_not_directory"
 
-    repo_path = Path(repo_root).resolve()
-    registered, list_err = _list_registered_worktrees(repo_path, timeout=timeout)
+    target = resolve_worktree_prune_target(repo_root, None, repo_common_dir=repo_common_dir,
+                                           timeout=timeout)
+    if not target:
+        return False, "git_worktree_list_failed"
+    repo_common, is_git_dir = target
+    registered, list_err = _list_registered_worktrees(repo_common, timeout=timeout, is_git_dir=is_git_dir)
     if registered is None:
         return False, list_err or "git_worktree_list_failed"
     if expected_wt not in registered:
         return False, "unregistered_worktree"
-
-    repo_common, repo_common_err = _resolve_git_common_dir(repo_path, timeout=timeout)
-    if repo_common is None:
-        return False, repo_common_err or "git_common_dir_failed"
     wt_common, wt_common_err = _resolve_git_common_dir(expected_wt, timeout=timeout)
     if wt_common is None:
         return False, wt_common_err or "git_common_dir_failed"
@@ -4634,7 +4636,7 @@ def remove_managed_worktree(
     worktree_path: Union[str, Path],
     force: bool = False,
     *,
-    prune_repo: bool = True,
+    prune_repo: bool = False,
     repo_common_dir: Optional[Union[str, Path]] = None,
     timeout: float = 30.0,
 ) -> Tuple[bool, str]:
@@ -4821,6 +4823,7 @@ def remove_orphan_worktree_dir(
     delegations_dir: Union[str, Path],
     dir_name: str,
     *,
+    prune_repo: bool = False,
     timeout: float = 30.0,
 ) -> Tuple[bool, str, Optional[Path]]:
     """Safely remove an orphan directory inside `<delegations_dir>/worktrees/<dir_name>`.
@@ -4906,7 +4909,8 @@ def remove_orphan_worktree_dir(
             )
         except (OSError, subprocess.SubprocessError):
             pass
-        prune_repo_worktrees(verified_common, is_git_dir=True, timeout=timeout)
+        if prune_repo:
+            prune_repo_worktrees(verified_common, is_git_dir=True, timeout=timeout)
 
     return True, "removed", verified_common
 
@@ -4992,6 +4996,7 @@ class AppServerRoundResult:
     round_token_usage: Optional[Dict[str, Any]] = None
     inject_fallback_used: bool = False
     inject_uncertain: bool = False
+    handoff_delivery_state: Optional[str] = None
     forked_from_thread_id: Optional[str] = None
     forked_last_turn_id: Optional[str] = None
 
@@ -5040,7 +5045,7 @@ def _pre_submit_ids(
     ids = _extract_valid_turn_ids(thread)
     if op not in ("resume", "fork"):
         return ids or []
-    if (op == "fork" and not ids) or (is_unix and ids is None):
+    if op == "fork" or (is_unix and ids is None):
         ids = None
         try:
             read = client.thread_read(tid, include_turns=True, timeout=min(5.0, float(timeout)))
@@ -5070,6 +5075,8 @@ def run_app_server_round(
     ] = None,
     on_turn_submit_rejected: Optional[Callable[[Exception], None]] = None,
     on_turn_started: Optional[Callable[[str], None]] = None,
+    on_turn_ready: Optional[Callable[[str], None]] = None,
+    on_history_delivered: Optional[Callable[[], None]] = None,
     on_progress: Optional[
         Callable[[Optional[str], str, Optional[Dict[str, Any]]], None]
     ] = None,
@@ -5206,10 +5213,10 @@ def run_app_server_round(
             if timings["firstEventAt"] is None and normalizer.first_event_at is not None:
                 timings["firstEventAt"] = normalizer.first_event_at
             if completed is not None:
-                lifecycle.begin_closing()
-                if client is not None:
-                    client.set_approval_scope(None, None)
                 with state_lock:
+                    lifecycle.begin_closing()
+                    if client is not None:
+                        client.set_approval_scope(None, None)
                     if turn_completed_info is None:
                         turn_completed_info = completed
                         timings["turnCompletedAt"] = now_iso()
@@ -5571,6 +5578,8 @@ def run_app_server_round(
     inject_uncertain = False
     forked_from = None
     forked_turn = None
+    source_prefix = None
+    delivery_state = "pending" if op == "handoff_inject" else None
     prompt_text = config.prompt_text
 
     try:
@@ -5629,6 +5638,8 @@ def run_app_server_round(
             if source_id is not None:
                 read = client.thread_read(source_id, include_turns=True, timeout=config.rpc_timeout)
                 resolved = _resolve_fork_turn(read.get("thread"), source_id, requested_turn)
+                history_ids = _extract_valid_turn_ids(read["thread"])
+                source_prefix = history_ids[:history_ids.index(resolved) + 1]
                 tid, thread_resp = client.thread_fork(
                     source_id, last_turn_id=resolved, cwd=config.cwd,
                     developer_instructions=config.developer_instructions,
@@ -5722,6 +5733,11 @@ def run_app_server_round(
                     client, tid, thread_obj, op, is_unix, config.rpc_timeout,
                 )
 
+                if source_prefix and (not pre_submit_turn_ids
+                        or pre_submit_turn_ids[:len(source_prefix)] != source_prefix
+                        or len(set(pre_submit_turn_ids)) != len(pre_submit_turn_ids)):
+                    pre_submit_turn_ids = None
+
                 with state_lock:
                     active_thread_id = tid
                 timings["threadReadyAt"] = now_iso()
@@ -5730,8 +5746,8 @@ def run_app_server_round(
                 if on_thread_started is not None:
                     try:
                         on_thread_started(tid, client.pid, control_sock_path)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        raise AppServerError(f"Thread registration failed: {exc}") from exc
 
             if resume_aborted or (
                 is_externally_stopped is not None and is_externally_stopped()
@@ -5746,6 +5762,7 @@ def run_app_server_round(
                         client.thread_inject_items(tid, config.handoff_inject_items,
                                                    timeout=config.rpc_timeout)
                     except (AppServerTimeoutError, AppServerTransportError):
+                        delivery_state = "uncertain"
                         inject_uncertain = True
                         raise
                     except AppServerRpcError as exc:
@@ -5759,6 +5776,10 @@ def run_app_server_round(
                             "type": "handoff.inject_fallback", "threadId": tid,
                             "code": exc.code, "error": exc.message,
                         })
+                    else:
+                        delivery_state = "delivered"
+                        if on_history_delivered:
+                            on_history_delivered()
                 input_items = build_user_input(prompt_text, config.images)
                 turn_start_aborted = False
                 turn_id: Optional[str] = None
@@ -5867,8 +5888,8 @@ def run_app_server_round(
                     stopped_during_start = bool(
                         is_externally_stopped is not None and is_externally_stopped()
                     )
-                    if not stopped_during_start:
-                        client.set_approval_scope(tid, turn_id)
+                    if inject_fallback_used:
+                        delivery_state = "delivered"
 
                     # Strictly bind normalizer to (tid, turn_id) and replay matching buffered events
                     _, early_done = normalizer.bind_turn(tid, turn_id)
@@ -5882,13 +5903,6 @@ def run_app_server_round(
                             timings["turnCompletedAt"] = now_iso()
                             client.set_approval_scope(None, None)
                             turn_done_event.set()
-
-                    if turn_done_event.is_set():
-                        lifecycle.begin_closing()
-                    else:
-                        lifecycle.begin_accepting()
-                        if stopped_during_start:
-                            lifecycle.begin_interrupting()
 
                     if on_turn_started is not None:
                         try:
@@ -5910,6 +5924,15 @@ def run_app_server_round(
                                 f"on_turn_started registration failed: {exc}. "
                                 f"Interrupt {interrupt_result}, terminal confirmed={turn_confirmed_terminal}"
                             ) from exc
+                    with state_lock:
+                        if turn_done_event.is_set() or turn_completed_info is not None or stopped_during_start:
+                            lifecycle.begin_closing()
+                        else:
+                            lifecycle.begin_accepting()
+                            if lifecycle.state == "accepting":
+                                client.set_approval_scope(tid, turn_id)
+                    if on_turn_ready is not None:
+                        on_turn_ready(turn_id)
                     _emit_progress()
 
                     # 4. Wait for turn completion, callback error, EOF, timeout, or external stop
@@ -6092,6 +6115,38 @@ def run_app_server_round(
                 client.set_approval_scope(None, None)
             if control_server is not None:
                 control_server.stop()
+            items = None
+            if client is not None:
+                client.drain_notifications()
+                pending = any(r["rpcOutcome"] in ("acked", "rpc_timeout", "disconnected")
+                              and r["observationOutcome"] != "delivered"
+                              for r in normalizer.get_steer_receipts())
+                if pending and active_thread_id and active_turn_id:
+                    try:
+                        read = client.thread_read(active_thread_id, include_turns=True,
+                                                  timeout=min(2.0, config.rpc_timeout))
+                        thread = read.get("thread")
+                        if isinstance(thread, dict) and thread.get("id") == active_thread_id:
+                            for turn in thread.get("turns") or []:
+                                if (isinstance(turn, dict) and turn.get("id") == active_turn_id
+                                        and isinstance(turn.get("items"), list)):
+                                    items = turn["items"]
+                                    break
+                    except (AppServerError, OSError, ValueError, TypeError):
+                        pass
+                    client.drain_notifications()
+            receipts = normalizer.finalize_steer_receipts(
+                turn_completed_cleanly=turn_status == "completed" and turn_confirmed_terminal,
+                thread_items=items,
+            )
+        except Exception as exc:
+            receipts = normalizer.get_steer_receipts()
+            pending_completion_write = False
+            turn_status = "failed"
+            error_message = str(exc)
+        finally:
+            normalizer.close()
+        try:
             if client is not None:
                 grace_s = config.close_grace_timeout if pending_completion_write else 2.0
                 exit_code = client.close(grace_timeout=grace_s)
@@ -6123,11 +6178,7 @@ def run_app_server_round(
                     is_fresh_thread=op in ("start", "handoff_inject"), is_fork=op == "fork",
                 )
                 compaction_count = normalizer.compaction_count
-                receipts = normalizer.finalize_steer_receipts(
-                    turn_completed_cleanly=turn_status == "completed" and turn_confirmed_terminal,
-                )
             finally:
-                normalizer.close()
                 lifecycle.mark_closed()
 
     return AppServerRoundResult(
@@ -6162,6 +6213,8 @@ def run_app_server_round(
         round_token_usage=telemetry["roundTokenUsage"],
         inject_fallback_used=inject_fallback_used,
         inject_uncertain=inject_uncertain,
+        handoff_delivery_state=(("uncertain" if turn_submitted else "failed")
+                                if delivery_state == "pending" else delivery_state),
         forked_from_thread_id=forked_from,
         forked_last_turn_id=forked_turn,
     )

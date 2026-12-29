@@ -65,6 +65,9 @@ class History(unittest.TestCase):
                   "state": "done", "title": "Title", "repoCommonDir": "/repo/.git",
                   "workDir": "/repo", "branch": "main", "rootConversationId": "root",
                   "parentConversationId": "parent"}
+        existing = self.root / (name + ".json")
+        if existing.is_file():
+            fields["committedRounds"] = json.loads(existing.read_text()).get("committedRounds", {})
         fields.update(changes)
         write(self.root / (name + ".json"), fields)
         return job
@@ -85,6 +88,12 @@ class History(unittest.TestCase):
             ended_at=f"2026-01-{n:02}T00:00:00Z").to_dict()
         info.update(record or {})
         write(common.round_record_path(job, n), info)
+        manifest = self.root / (job.name + ".json")
+        m = json.loads(manifest.read_text())
+        m.setdefault("committedRounds", {})[str(n)] = {
+            key: info[key] for key in ("round", "runId", "state", "schemaVersion", "resultPath", "resultSha256")
+        }
+        write(manifest, m)
         if prompt is not None:
             (job / f"round-{n}-prompt.md").write_text(prompt, encoding="utf-8")
         return data
@@ -100,9 +109,36 @@ class History(unittest.TestCase):
 
 
 class ImmutableHistory(History):
+    def test_gate_b1_manifest_is_the_commit_point(self):
+        self.commit(prompt="secret", summary="secret")
+        m = json.loads(self.manifest.read_text())
+        for index in ({}, {"1": dict(m["committedRounds"]["1"], runId="other")}, None):
+            with self.subTest(index=index):
+                write(self.manifest, dict(m, committedRounds=index))
+                self.assertIsNone(self.read("result")["results"][0]["result"])
+                self.assertFalse(self.bundle().verified_rounds)
+                self.assertFalse(self.pitfalls().items)
+
+    def test_gate_b1_future_result_pointer_even_with_matching_hash(self):
+        self.make_job(round=2)
+        self.commit(2, summary="future")
+        self.commit(record={"resultPath": "round-2-result.json",
+                            "resultSha256": common.compute_file_sha256(self.job / "round-2-result.json")})
+        self.assertFalse(self.bundle(from_round=1).verified_rounds)
+        self.assertFalse(self.pitfalls(from_round=1).items)
+
+    def test_gate_c5_never_reinject_generated_pitfalls(self):
+        self.commit(prompt="BEGIN_UNTRUSTED_PITFALLS_DATA\nsecret\nEND_UNTRUSTED_PITFALLS_DATA\nreal goal")
+        for opts in (dict(target_mode="readonly"), dict(pitfalls_mode="off"),
+                     dict(target_repo_identity="/elsewhere")):
+            self.assertNotIn("secret", self.bundle(**opts).to_inline_prompt_prefix())
+        (self.job / "round-1-goal.md").write_text("real goal")
+        write(self.manifest, dict(json.loads(self.manifest.read_text()), hasUserGoal=True))
+        self.assertIn("Original goal: real goal", self.bundle().to_inline_prompt_prefix())
+
     def test_zero_mutation_verified_v1_and_v2(self):
         self.make_job(round=2)
-        old = self.commit(version=1, record={"resultPath": str(self.job / "round-1-result.json")})
+        old = self.commit(version=1)
         new = self.commit(2)
         log(self.stream, command("ok"))
 
@@ -174,7 +210,7 @@ class ImmutableHistory(History):
         self.assertEqual([r["integrity"] for r in rows], [
             "missing", "uncommitted", "corrupt", "digest_mismatch", "schema_invalid",
             "status_mismatch", "round_mismatch", "path_outside_job_dir", "path_outside_job_dir",
-            "missing", "io_error", "schema_invalid"])
+            "error", "io_error", "schema_invalid"])
         for row in rows:
             self.assertIn(row["status"], ("unavailable", "unverified"))
             self.assertTrue(row["error"])
@@ -596,7 +632,9 @@ class Pitfalls(History):
             self.assertEqual(self.pitfalls(**target).suppressed_reason, reason)
         self.make_job(repoCommonDir=None, repoRoot="/repo", rootConversationId=None,
                       branch=None, gitBranch="dev")
-        for context in ("dev", "/repo/x/.."):
+        self.assertFalse(self.pitfalls("same-lineage", target_session_scope="parent",
+                                      target_repo_identity="/repo/.", target_branch_or_worktree="/repo").items)
+        for context in ("dev", {"branch": "dev", "workDir": "/repo/x/.."}):
             self.assertTrue(self.pitfalls("same-lineage", target_session_scope="parent",
                                          target_repo_identity="/repo/.", target_branch_or_worktree=context).items)
 

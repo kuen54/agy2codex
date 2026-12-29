@@ -354,6 +354,17 @@ def _matches(
     )
 
 
+def check_manual_takeover(root: Path, checkout: str) -> None:
+    """Old manual takeovers have no holder. Read snapshots under checkout flock."""
+    for path in root.glob("*.json"):
+        m = read_json_typed(path).data
+        if not m or not manual_takeover(m):
+            continue
+        target = checkout_for_manifest(m)
+        if target and _Checkout.for_path(root, target).realpath == checkout:
+            raise CheckoutBusyError(checkout, "active_takeover", m.get("jobId"), None)
+
+
 def acquire_checkout_writer(
     delegations_dir: Path, checkout_path: PathArg, writer: WriterHolder, *,
     force: bool = False, allow_foreign_worktree: bool = False,
@@ -366,6 +377,7 @@ def acquire_checkout_writer(
         raise ForeignManagedWorktreeError(*managed, Path(canonical))
     with _transaction(delegations_dir, canonical) as (checkout, state):
         _check_write_access(state, liveness_checker)
+        check_manual_takeover(Path(delegations_dir), checkout.realpath)
         old = state.writer
         if old and (old.job_id, old.run_id) != (writer.job_id, writer.run_id):
             if not _dead(old, liveness_checker):
@@ -432,14 +444,15 @@ def transition_writer_to_takeover(
 ) -> CheckoutState:
     with _transaction(delegations_dir, checkout_path) as (checkout, state):
         _check_write_access(state, liveness_checker)
+        check_manual_takeover(Path(delegations_dir), checkout.realpath)
         writer = state.writer
         if writer and writer.job_id == job_id:
             if not _matches(writer, job_id, expected_round, expected_run_id):
                 raise TakeoverStateError(checkout.realpath, "writer_mismatch", job_id, state.takeover)
-        elif writer and not readonly and not _dead(writer, liveness_checker):
+        elif writer and not _dead(writer, liveness_checker):
             raise CheckoutBusyError(checkout.realpath, "active_writer", writer.job_id, state)
         holder = TakeoverHolder(kind, job_id, epoch, pid, pid_start_time, acquired_at=now_iso())
-        return checkout.commit(state, writer=writer if readonly else None, takeover=holder)
+        return checkout.commit(state, writer=None, takeover=holder)
 
 
 def handback_takeover(
@@ -473,6 +486,9 @@ def set_checkout_quarantine(
 ) -> CheckoutState:
     with _transaction(delegations_dir, checkout_path) as (checkout, state):
         _check_not_reserved(state)
+        if state.takeover:
+            raise CheckoutBusyError(checkout.realpath, "active_takeover", state.takeover.job_id, state)
+        check_manual_takeover(Path(delegations_dir), checkout.realpath)
         if state.writer and state.writer.job_id != job_id:
             raise CheckoutBusyError(checkout.realpath, "active_writer", state.writer.job_id, state)
         if state.writer and not _matches(state.writer, job_id, expected_round, expected_run_id):
@@ -512,6 +528,7 @@ def reserve_checkout_deletion(
             blocked("active_takeover", state.takeover.job_id)
         if state.writer and not _dead(state.writer, liveness_checker):
             blocked("active_writer", state.writer.job_id)
+        check_manual_takeover(Path(delegations_dir), checkout.realpath)
         active = [key for key, reader in state.readers.items() if not _dead(reader, liveness_checker)]
         if active:
             blocked("active_readers", active[0], readerJobIds=active)
@@ -536,17 +553,49 @@ _MANIFEST_PATHS = ("checkoutRealpath", "checkoutPath", "workDir", "repoRoot", "w
 _MANIFEST_PIDS = ("childPid", "supervisorPid", "ownerPid", "launcherPid", "pid")
 
 
+def checkout_for_manifest(m: Mapping[str, Any]) -> Optional[str]:
+    if m.get("checkoutRealpath"):
+        return m["checkoutRealpath"]
+    if m.get("isWorktree"):
+        return m.get("workDir")
+    return m.get("repoRoot") or m.get("workDir")
+
+
+def manual_takeover(m: Mapping[str, Any]) -> bool:
+    return bool(m.get("takeover") or
+                (m.get("state") == "human_takeover" and not m.get("takeoverPending")))
+
+
+def normalize_stop_fields(m: Dict[str, Any]) -> None:
+    if not m.get("abandoned") and m.get("physicalStopProven") is None:
+        m.pop("physicalStopProven", None)
+
+
+def process_group_live(m: Mapping[str, Any]) -> bool:
+    # Supervisors and local children launch in private sessions. Older manifests
+    # may only have the former leader's PID after the leader has exited.
+    for key in ("pgid", "childPgid", "childPid", "supervisorPgid", "supervisorPid"):
+        pgid = m.get(key)
+        if type(pgid) is not int or pgid <= 1 or pgid == os.getpgrp():
+            continue
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            continue
+        except (OSError, OverflowError):
+            return True
+        return True
+    return False
+
+
 def _manifest_blocker(
     manifest: Mapping[str, Any], canonical: str, checker: LivenessChecker,
 ) -> Optional[str]:
-    for key in ("jobId", "state"):
-        if not isinstance(manifest.get(key), str) or not manifest[key].strip():
-            return "invalid_manifest"
-    for key in ("abandoned", "physicalStopProven", "quarantined"):
-        if key in manifest and not isinstance(manifest[key], bool):
-            return "invalid_manifest"
     paths = []
-    for key in _MANIFEST_PATHS:
+    # A recorded target is authoritative. The primary repoRoot of a managed
+    # worktree is a source reference, not the checkout occupied by this job.
+    keys = ("checkoutRealpath",) if manifest.get("checkoutRealpath") is not None else _MANIFEST_PATHS
+    for key in keys:
         value = manifest.get(key)
         if value is None:
             continue
@@ -555,6 +604,17 @@ def _manifest_blocker(
         paths.append(Path(canonicalize_checkout_path(value)))
     if not paths:
         return "invalid_manifest"
+    root = Path(canonical)
+    if not any(path == root or root in path.parents for path in paths):
+        return None
+    manifest = dict(manifest)
+    normalize_stop_fields(manifest)
+    for key in ("jobId", "state"):
+        if not isinstance(manifest.get(key), str) or not manifest[key].strip():
+            return "invalid_manifest"
+    for key in ("abandoned", "physicalStopProven", "quarantined"):
+        if key in manifest and not isinstance(manifest[key], bool):
+            return "invalid_manifest"
     pid_fields = {k: manifest[k] for name in _MANIFEST_PIDS
                   for k in (name, name + "StartTime") if k in manifest}
     try:
@@ -569,9 +629,6 @@ def _manifest_blocker(
     except ValueError:
         return "invalid_manifest"
 
-    root = Path(canonical)
-    if not any(path == root or root in path.parents for path in paths):
-        return None
     takeover = manifest.get("takeover")
     if manifest["state"] == "human_takeover" or (takeover is not None and takeover is not False):
         return "human_takeover"
@@ -589,6 +646,8 @@ def _manifest_blocker(
     if manifest.get("abandoned") and manifest.get("physicalStopProven") is not True:
         return "abandoned_unproven"
     if any(getattr(holder, key) is not None for key in _PID_FIELDS) and not _dead(holder, checker):
+        return "local_pid_unconfirmed"
+    if process_group_live(manifest):
         return "local_pid_unconfirmed"
     return None
 

@@ -12,7 +12,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, Literal, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import agy2codex_common as common
 
@@ -64,9 +64,10 @@ def compute_request_payload_hash(command: str, normalized_params: Mapping[str, A
                 if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
                     raise ValueError(f"{key} must be a sequence")
                 if key == "images":
-                    if any(not isinstance(p, (str, os.PathLike)) for p in value):
+                    if any(not isinstance(p, (str, os.PathLike, bytes)) for p in value):
                         raise ValueError("images must contain file paths")
-                    value = [common.compute_file_sha256(Path(p).expanduser()) for p in value]
+                    value = [common.compute_bytes_sha256(p) if isinstance(p, bytes)
+                             else common.compute_file_sha256(Path(p).expanduser()) for p in value]
                 else:
                     if not all(_nonblank(plugin) for plugin in value):
                         raise ValueError("Expected non-blank plugin IDs")
@@ -81,7 +82,8 @@ def compute_request_payload_hash(command: str, normalized_params: Mapping[str, A
     for file_key, text_key in (("spec_file", "spec_text"), ("message_file", "message")):
         path = params.pop(file_key, None)
         if path is not None and params.get(text_key) is None:
-            params[text_key] = common.compute_file_sha256(Path(path).expanduser())
+            params[text_key] = (common.compute_bytes_sha256(path) if isinstance(path, bytes)
+                                else common.compute_file_sha256(Path(path).expanduser()))
     raw = json.dumps(
         {"command": _command(command), "params": params},
         sort_keys=True, ensure_ascii=False, separators=(",", ":"),
@@ -154,6 +156,9 @@ def _validate(data: Dict[str, Any]) -> None:
                 or any(data[k] is not None for k in ("exitCode", "response", "completedAt"))):
             raise ReceiptError("Invalid pending receipt")
     elif data["state"] == "completed":
+        if (isinstance(data["response"], dict) and "jobId" in data["response"]
+                and (not data["jobId"] or data["jobId"] != data["response"]["jobId"])):
+            raise ReceiptError("Inconsistent completed receipt jobId")
         if (data["phase"] != "completed" or type(data["exitCode"]) is not int
                 or not isinstance(data["response"], dict)
                 or common.parse_iso(data["completedAt"]) is None):
@@ -283,7 +288,7 @@ class ReceiptStore:
         code, payload = int(exit_code), dict(response)
         with self._locked():
             data = self._existing(request_id)
-            updates = {"jobId": job_id, "round": round_num, "runId": run_id,
+            updates = {"jobId": job_id or data["jobId"] or payload.get("jobId"), "round": round_num, "runId": run_id,
                        "turnId": turn_id, "exitCode": code, "response": payload}
             updates = {k: v for k, v in updates.items() if v is not None}
             if data["state"] == "completed":
@@ -308,6 +313,8 @@ class ReceiptStore:
     def prune_expired_receipts(
         self, max_age_seconds: float, protected_job_ids: Iterable[str], *,
         dry_run: bool = False, now: Optional[datetime] = None,
+        scan_cutoff: Optional[datetime] = None,
+        is_protected: Optional[Callable[[Dict[str, Any]], bool]] = None,
     ) -> Dict[str, Any]:
         """Report request IDs for valid receipts and paths for unreadable files."""
         if not math.isfinite(max_age_seconds) or max_age_seconds < 0:
@@ -334,7 +341,21 @@ class ReceiptStore:
                 # While launching there is no job ID for the cleanup snapshot to protect.
                 # A zero-age sweep must not allow a second copy of a live request.
                 pid = data.get("creatorPid")
-                if data["state"] == "pending" and type(pid) is int and pid > 0:
+                if scan_cutoff and (max(common.parse_iso(data[k]) for k in ("createdAt", "updatedAt"))
+                                    >= scan_cutoff or stamp >= scan_cutoff):
+                    summary["preserved"].append(data["requestId"])
+                    continue
+                job = data["jobId"]
+                if job:
+                    snapshot = common.read_json_typed(self.directory.parent / f"{job}.json")
+                    if snapshot.status != "missing" and (
+                        not snapshot.data or snapshot.data.get("jobId") != job
+                        or common.manifest_protected(snapshot.data)
+                        or (is_protected and is_protected(snapshot.data))
+                    ):
+                        summary["preserved"].append(data["requestId"])
+                        continue
+                if type(pid) is int and pid > 0:
                     try:
                         os.kill(pid, 0)
                     except ProcessLookupError:

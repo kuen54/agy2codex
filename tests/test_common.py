@@ -523,7 +523,7 @@ class TestRecords(unittest.TestCase):
 
 class TestCheckoutState(unittest.TestCase):
     def setUp(self):
-        self.v2 = {"lockSchemaVersion": 2, "checkoutRealpath": "/repo", "readers": {}}
+        self.v2 = common.CheckoutState(checkout_realpath="/repo").to_dict()
         self.legacy = {
             "jobId": "old", "round": 3, "runId": "run", "repoRoot": "/repo",
             "backend": "app-server", "appServerUrl": "unix:///socket",
@@ -548,9 +548,6 @@ class TestCheckoutState(unittest.TestCase):
             self.v2,
             writer={"jobId": "write", "runId": "run", "pid": 33},
             readers={"one": {"pid": 6}, "two": {"jobId": "two", "runId": "r"}},
-            takeover={"kind": "manual", "jobId": "hold", "epoch": "e"},
-            quarantine={"jobId": "q", "reason": "unknown"},
-            deleteReservation={"jobId": "delete"},
         )
         before = deepcopy(raw)
         state = common.CheckoutState.from_dict(raw)
@@ -558,9 +555,12 @@ class TestCheckoutState(unittest.TestCase):
         self.assertEqual(state.writer, common.WriterHolder("write", "run", 33))
         self.assertEqual(state.readers, {"one": common.ReaderHolder("one", pid=6),
                                          "two": common.ReaderHolder("two", "r")})
-        self.assertEqual(state.takeover, common.TakeoverHolder("manual", "hold", "e"))
-        self.assertEqual(state.quarantine, common.QuarantineRecord("q", "unknown"))
-        self.assertEqual(state.delete_reservation, common.DeleteReservation("delete"))
+        for key, holder in (("takeover", common.TakeoverHolder("manual", "hold", "e")),
+                            ("quarantine", common.QuarantineRecord("q", "unknown")),
+                            ("deleteReservation", common.DeleteReservation("delete"))):
+            self.assert_corrupt(dict(raw, **{key: holder.to_dict()}))
+            other = dict(self.v2, **{key: holder.to_dict()})
+            self.assertEqual(common.CheckoutState.from_dict(other).to_dict(), other)
         encoded = state.to_dict()
         self.assertEqual(set(encoded), set(raw))
         self.assertEqual(common.CheckoutState.from_dict(encoded), state)

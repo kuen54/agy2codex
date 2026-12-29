@@ -3793,16 +3793,21 @@ DUAL_MOCK_CODEX_SCRIPT = textwrap.dedent(
             injection = os.environ.get("MOCK_INJECTION")
             if injection == "disconnect":
                 sys.exit(1)
-            if injection == "unsupported":
+            if injection == "schema":
+                send({"id": req_id, "error": {"code": -32600, "message": "invalid request: unknown variant output_text, expected input_text"}})
+            elif injection in ("unsupported", "inline_rejected"):
                 send({"id": req_id, "error": {"code": -32601, "message": "Unknown method"}})
             else:
                 send({"id": req_id, "result": {}})
         elif method in ("thread/read", "thread/fork"):
             history = [{"id": name, "status": "completed", "items": []} for name in ("old", "latest")]
             tid = params["threadId"]
+            if tid == "forked-thread":
+                history = fork_history
             if method == "thread/fork":
                 if params.get("lastTurnId") == "old":
                     history = history[:1]
+                fork_history = history
                 active_thread_id = tid = "forked-thread"
                 active_cwd = params["cwd"]
             send({"id": req_id, "result": {"thread": {"id": tid, "turns": history}}})
@@ -3811,6 +3816,9 @@ DUAL_MOCK_CODEX_SCRIPT = textwrap.dedent(
             active_cwd = params.get("cwd") or os.getcwd()
             send({"id": req_id, "result": {"thread": {"id": active_thread_id}}})
         elif method == "turn/start":
+            if os.environ.get("MOCK_INJECTION") == "inline_rejected":
+                send({"id": req_id, "error": {"code": -32602, "message": "bad params"}})
+                continue
             with state_lock:
                 turn_counter += 1
                 tid = f"turn_e2e_{turn_counter:03d}"
@@ -3966,6 +3974,308 @@ class TestAppServerBackendE2E(unittest.TestCase):
     def _snapshot(self):
         return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.delegations.rglob("*") if p.is_file()}
 
+    def _gate_cli(self, *argv):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env), contextlib.redirect_stdout(out):
+            code = dc.main(list(argv))
+        return code, json.loads(out.getvalue())
+
+    def _gate_job(self, job="gate", **kwargs):
+        path = dc.manifest_path_for(self.delegations, job)
+        job_dir = dc.job_dir_for(self.delegations, job).resolve()
+        job_dir.mkdir(parents=True, exist_ok=True)
+        m = dict(schemaVersion=1, jobId=job, jobDir=str(job_dir), round=1,
+                 runId="r1", state="done", childThreadId="thread", mode="workspace",
+                 backend="app-server", codexHome=os.path.realpath(self.codex_home),
+                 workDir=os.path.realpath(self.repo), repoRoot=os.path.realpath(self.repo),
+                 repoCommonDir=dc.detect_git_common_dir(str(self.repo)))
+        m.update(kwargs)
+        dc.atomic_write_json(path, m)
+        return m
+
+    def _gate_spawn(self, root, job, number, cmd):
+        dc.update_manifest_locked(root, job, lambda d: dict(d, state="running", activeTurnId="t", childThreadId="thread"))
+        return os.getpid()
+
+    def test_gate_a1_unidentified_reader_cannot_be_deleted(self):
+        m = self._gate_job(mode="readonly", state="running", runId=None, childPid=os.getpid())
+        dc.workspace.register_checkout_reader(self.delegations, m["repoRoot"],
+                                              dc.ReaderHolder("gate", "r1", pid=99999999))
+        with self.assertRaises(dc.workspace.DeleteReservationError):
+            dc.workspace.reserve_checkout_deletion(
+                self.delegations, m["repoRoot"], job_id="x", liveness_checker=dc._holder_checker(self.delegations))
+
+    def test_gate_a2_new_managed_target_uses_primary_after_source_removal(self):
+        backend = dc.app_server_backend
+        source = backend.create_managed_worktree(self.repo, self.delegations, "gate")
+        self._gate_job(workDir=str(source), managedWorktree=True, isWorktree=True)
+        children = []
+        with mock.patch.object(dc, "spawn_detached_supervisor", self._gate_spawn):
+            for cmd in ("handoff", "fork"):
+                args = (cmd, "gate", "--message", "go")
+                self.assertEqual(self._gate_cli(*args)[1]["error"], "foreign_managed_worktree")
+                code, child = self._gate_cli(*args, "--worktree")
+                self.assertEqual(code, 0, child)
+                self.assertEqual(child["repoRoot"], os.path.realpath(self.repo))
+                children.append(child)
+        self.assertTrue(backend.remove_managed_worktree(self.repo, self.delegations, "gate", source)[0])
+        for child in children:
+            self.assertTrue(backend.validate_managed_worktree_path(
+                source, self.delegations, child["jobId"], child["workDir"],
+                repo_common_dir=dc.read_manifest_locked(self.delegations, child["jobId"])["repoCommonDir"])[0])
+
+    def test_gate_a3_exec_registers_git_root_including_primary(self):
+        for linked in (True, False):
+            with self.subTest(linked=linked):
+                checkout = self.root / "linked" if linked else self.repo
+                if linked:
+                    subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--detach",
+                                    "-q", str(checkout)], check=True)
+                cwd = checkout / "sub"
+                cwd.mkdir()
+                m = self._gate_job(state="running", backend="exec", isWorktree=True, checkoutRealpath=None)
+                result = dc._set_session_workdir(self.delegations, "gate", m, str(cwd))
+                self.assertEqual(result["checkoutRealpath"], os.path.realpath(checkout))
+                with self.assertRaises(dc.RepoLockError):
+                    dc.acquire_repo_lock(self.delegations, str(checkout), "other")
+
+    def test_gate_a4_mode_must_be_valid_before_resume(self):
+        for mode in (None, "unknown"):
+            m = self._gate_job(mode=mode)
+            if mode is None:
+                del m["mode"]
+                dc.atomic_write_json(self.delegations / "gate.json", m)
+            with mock.patch.object(dc, "spawn_detached_supervisor", self._gate_spawn):
+                code, data = self._gate_cli("resume", "gate", "--message", "go")
+            self.assertNotEqual(code, 0)
+            self.assertEqual(data["error"], "invalid_mode")
+
+    def test_gate_a5_resume_omits_null_proof(self):
+        self._gate_job(physicalStopProven=True)
+        with mock.patch.object(dc, "spawn_detached_supervisor", self._gate_spawn):
+            code, data = self._gate_cli("resume", "gate", "--message", "go")
+        self.assertEqual(code, 0, data)
+        self.assertNotIn("physicalStopProven", data)
+
+    def test_gate_a6_legacy_takeover_requires_handback(self):
+        self._gate_job(state="human_takeover")
+        with mock.patch.object(dc, "spawn_detached_supervisor", self._gate_spawn):
+            self.assertEqual(self._gate_cli("resume", "gate", "--force", "--message", "go")[0], 2)
+        with self.assertRaises(dc.RepoLockError):
+            dc.acquire_repo_lock(self.delegations, str(self.repo), "other")
+        self.assertNotEqual(self._gate_cli("abandon", "gate")[0], 0)
+        code, out = self._gate_cli("handback", "gate")
+        self.assertEqual((code, out["state"]), (0, "cancelled"))
+        dc.acquire_repo_lock(self.delegations, str(self.repo), "other")
+
+    def test_gate_a7_exec_validation_and_failure_rollback(self):
+        for job, thread in (("missing", None), ("failed", "thread")):
+            with self.subTest(job=job):
+                before = self._gate_job(job, childThreadId=thread)
+                with mock.patch.object(os, "execvpe", side_effect=OSError("launch failed")), \
+                        mock.patch.object(os, "chdir"):
+                    self.assertNotEqual(self._gate_cli("takeover", job, "--exec")[0], 0)
+                self.assertEqual(dc.read_manifest_locked(self.delegations, job), before)
+                self.assertIsNone(dc.workspace.inspect_checkout_state(self.delegations, self.repo))
+
+    def test_gate_a8_abandon_rechecks_process_and_fences_quarantine(self):
+        self._gate_job(state="running", childPid=os.getpid())
+        code, m = self._gate_cli("abandon", "gate")
+        self.assertEqual(code, 0, m)
+        self.assertTrue(m.get("stopPending"))
+        self.assertEqual(m["stopPendingRunId"], "r1")
+        code, out = self._gate_cli("cancel", "gate")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(out["childStopped"] or out["supervisorStopped"])
+        self.assertNotEqual(self._gate_cli("cleanup", "--clear-quarantine", "gate")[0], 0)
+        with self.assertRaises(dc.RepoLockError):
+            dc.acquire_repo_lock(self.delegations, str(self.repo), "other")
+
+    def test_gate_a8_orphan_group_and_remote_block_clear(self):
+        self._gate_job(childPid=99999999, pgid=99999998)
+        self._gate_cli("abandon", "gate")
+        with mock.patch.object(os, "killpg", return_value=None):
+            self.assertFalse(self._gate_cli("cancel", "gate")[1]["childStopped"])
+            self.assertNotEqual(self._gate_cli("cleanup", "--clear-quarantine", "gate")[0], 0)
+        dc.update_manifest_locked(self.delegations, "gate", lambda d: dict(
+            d, appServerUrl="unix:///daemon", remoteTurnConfirmedTerminal=False))
+        with mock.patch.object(dc.app_server_backend, "probe_unix_turn_status",
+                               return_value={"ok": True, "terminal": False}):
+            self.assertNotEqual(self._gate_cli("cleanup", "--clear-quarantine", "gate")[0], 0)
+
+    def test_gate_a9_orphan_cleanup_does_not_prune_repository(self):
+        backend = dc.app_server_backend
+        for opt in (False, True):
+            path = backend.create_managed_worktree(self.repo, self.delegations, "orphan" + str(opt))
+            with mock.patch.object(backend, "prune_repo_worktrees") as prune:
+                self._gate_cli("cleanup", "--worktree-only", "--force-worktree",
+                               *(["--prune-git"] if opt else []))
+                self.assertFalse(path.exists())
+                self.assertEqual(prune.called, opt)
+
+    def _gate_commit(self):
+        m = self._gate_job(state="running", resultSchemaVersion=2)
+        result = Path(m["jobDir"]) / "round-1-result.json"
+
+        def finish(disk):
+            dc._publish_result(disk, result, dict(
+                status="done", summary="private", files_changed=[], verification=[],
+                question_for_parent=None, options=[], blocker_reason=None,
+                discovered_invariants=["private"], tried_and_rejected=[]))
+            return dict(disk, committedResultRunId="r1", resultPath=str(result), state="done")
+        return dc.update_manifest_locked(self.delegations, "gate", finish)
+
+    def test_gate_b1_manifest_write_failure_hides_prepared_result(self):
+        write = dc.atomic_write_json
+        def fail(path, data):
+            if path.name == "gate.json" and data.get("state") == "done":
+                raise OSError("manifest write failed")
+            write(path, data)
+        with mock.patch.object(dc, "atomic_write_json", side_effect=fail), self.assertRaises(OSError):
+            self._gate_commit()
+        dc.update_manifest_locked(self.delegations, "gate", lambda d: dict(d, state="failed"))
+        self.assertFalse(dc.context.build_handoff_bundle(self.delegations, "gate", "new").verified_rounds)
+        self.assertIsNone(self._gate_cli("read", "gate", "--view", "result", "--json")[1]["results"][0]["result"])
+
+    def test_gate_b2_wait_must_require_digest_and_version(self):
+        m = self._gate_commit()
+        for key in ("committedResultSha256", "resultSchemaVersion", "committedRounds"):
+            for remove in (True, False):
+                with self.subTest(key=key, remove=remove):
+                    corrupt = dict(m)
+                    corrupt[key] = None
+                    if remove:
+                        del corrupt[key]
+                    dc.atomic_write_json(self.delegations / "gate.json", corrupt)
+                    code, data = self._gate_cli("wait", "gate")
+                    self.assertEqual((code, data["result"], data["resultIntegrity"]), (1, None, "error"))
+
+    def test_gate_b3_receipt_linked_before_start_and_resume(self):
+        self._gate_job(mode="readonly")
+        store = dc.ReceiptStore(self.delegations)
+        for name, argv in (("start", ["start", "--repo", str(self.repo), "--mode", "readonly", "--prompt", "go"]),
+                           ("resume", ["resume", "gate", "--message", "go"])):
+            with self.subTest(name=name):
+                seen = []
+                def spawn(root, job, number, cmd):
+                    receipt = dc.read_json_file(store.receipt_path(name))
+                    seen.append((receipt["phase"], receipt["jobId"], receipt["round"], receipt["runId"]))
+                    return self._gate_spawn(root, job, number, cmd)
+                with mock.patch.object(dc, "spawn_detached_supervisor", spawn):
+                    code, out = self._gate_cli(*argv, "--request-id", name)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(seen, [("dispatched_uncertain", out["jobId"], out["round"], out["runId"])])
+
+    def test_gate_b3_uncertain_launch_keeps_receipt_and_occupancy(self):
+        argv = ("start", "--repo", str(self.repo), "--prompt", "go", "--request-id", "uncertain")
+        with mock.patch.object(dc, "spawn_detached_supervisor", side_effect=RuntimeError("lost response")) as spawn:
+            code, _ = self._gate_cli(*argv)
+            self.assertNotEqual(code, 0)
+            code, retry = self._gate_cli(*argv)
+            self.assertEqual(retry.get("phase"), "dispatched_uncertain")
+            lock = dc.workspace.inspect_checkout_state(self.delegations, self.repo)
+            self.assertEqual(lock.writer.job_id, retry["jobId"])
+            spawn.assert_called_once()
+
+    def test_gate_b4_no_global_prune_during_targeted_cleanup(self):
+        self._gate_job()
+        with mock.patch.object(dc.ReceiptStore, "prune_expired_receipts",
+                               return_value={"removed": []}) as prune:
+            for args in (("--worktree-only",), ("--job", "gate")):
+                self._gate_cli("cleanup", "--max-age-hours", "0", *args)
+            prune.assert_not_called()
+
+    def test_gate_b4_completed_during_cleanup_survives(self):
+        store = dc.ReceiptStore(self.delegations)
+        original = store.prune_expired_receipts
+        def concurrent(*args, **kwargs):
+            store.begin_or_replay("late", "start", "hash")
+            store.mark_dispatched("late", job_id="new")
+            receipt = store.complete_receipt("late", exit_code=0, response={"jobId": "new"})
+            dc.atomic_write_json(store.receipt_path("late"), dict(receipt, creatorPid=99999999))
+            return original(*args, **kwargs)
+        with mock.patch.object(dc.ReceiptStore, "prune_expired_receipts", side_effect=concurrent):
+            self._gate_cli("cleanup", "--max-age-hours", "0")
+        self.assertTrue(store.receipt_path("late").is_file())
+
+    def test_gate_b5_frozen_files_survive_replacement_after_hash(self):
+        spec, image = self.root / "spec", self.root / "test.png"
+        original = dc.compute_request_payload_hash
+        def replace(*args):
+            hashed = original(*args)
+            spec.write_text("replacement")
+            image.write_bytes(b"replacement")
+            return hashed
+        self._gate_job(mode="readonly")
+        for cmd, argv in (("start", ["start", "--mode", "readonly", "--repo", str(self.repo), "--spec"]),
+                          ("resume", ["resume", "gate", "--message-file"])):
+            with self.subTest(cmd=cmd), mock.patch.object(dc, "compute_request_payload_hash", replace), \
+                    mock.patch.object(dc, "spawn_detached_supervisor", self._gate_spawn):
+                spec.write_text("frozen user text")
+                image.write_bytes(b"original")
+                code, out = self._gate_cli(*argv, str(spec), "--image", str(image), "--request-id", cmd)
+                self.assertEqual(code, 0, out)
+                command = dc.read_json_file(Path(out["jobDir"]) / f"round-{out['round']}-cmd.json")
+                self.assertIn("frozen user text", Path(command["promptFile"]).read_text())
+                self.assertEqual(Path(command["images"][0]).read_bytes(), b"original")
+                self.assertEqual(Path(command["images"][0]).parent, Path(out["jobDir"]))
+
+    def _run_gate_supervisor(self, root, job, number, cmd):
+        with mock.patch.object(signal, "signal"):
+            dc.run_supervisor(root, job, number, cmd)
+        return os.getpid()
+
+    def test_gate_c1_checkout_registration_failure_interrupts_turn(self):
+        original = dc.update_repo_lock_pids
+        def register(*args, **kwargs):
+            return False if kwargs.get("active_turn_id") else original(*args, **kwargs)
+
+        with mock.patch.object(dc, "spawn_detached_supervisor", self._run_gate_supervisor), \
+                mock.patch.object(dc, "update_repo_lock_pids", register):
+            code, data = self._gate_cli("start", "--repo", str(self.repo), "--prompt", "run")
+        self.assertEqual(code, 1, data)
+        self.assertIn("turn/interrupt", [row["method"] for row in self._read_rpcs()])
+        self.assertIn("registration", data["errorSummary"])
+
+    def test_gate_c4_explicit_failure_and_rejected_inline_preserve_guard(self):
+        self._gate_job()
+        for failure in ("schema", "inline_rejected"):
+            self.base_env["MOCK_INJECTION"] = failure
+            with self.subTest(failure=failure), mock.patch.object(
+                    dc, "spawn_detached_supervisor", self._run_gate_supervisor):
+                code, data = self._gate_cli("handoff", "gate", "--message", "go")
+                self.assertEqual(code, 1, data)
+                m = dc.read_manifest_locked(self.delegations, data["jobId"])
+                self.assertTrue(m["injectUncertain"])
+                self.assertEqual(m["handoffDeliveryState"], "failed")
+                self.assertEqual(self._gate_cli("resume", m["jobId"], "--message", "go")[1]["error"],
+                                 "inject_uncertain")
+
+    def test_gate_c2_delivery_wins_over_transport_error(self):
+        m = dict(steerReceipts=[dict(rpcOutcome=rpc, observationOutcome=outcome)
+                               for rpc in ("rpc_timeout", "disconnected")
+                               for outcome in ("delivered", "unverifiable")])
+        self.assertFalse(dc._undelivered_steers(m))
+
+    def test_gate_c4_undelivered_handoff_blocks_forced_resume(self):
+        with mock.patch.object(dc, "spawn_detached_supervisor", self._gate_spawn):
+            for delivery in ("pending", "uncertain", "failed"):
+                self._gate_job(handoffFromJobId="source", injectUncertain=False,
+                               handoffDeliveryState=delivery, handoffDelivery="inline_fallback")
+                self.assertNotEqual(self._gate_cli("resume", "gate", "--force", "--message", "go")[0], 0)
+
+    def test_gate_c5_detached_target_suppresses_pitfalls(self):
+        self._gate_commit()
+        branch = dc.run_git(str(self.repo), ["symbolic-ref", "--short", "HEAD"])[1]
+        dc.update_manifest_locked(self.delegations, "gate", lambda d: dict(
+            d, branch=branch, rootConversationId="agy-root-appsrv"))
+        subprocess.run(["git", "-C", str(self.repo), "switch", "--detach", "-q"], check=True)
+        with mock.patch.object(dc, "spawn_detached_supervisor", self._gate_spawn):
+            code, data = self._gate_cli("start", "--repo", str(self.repo), "--prompt", "go",
+                                        "--include-pitfalls", "same-lineage")
+        self.assertEqual(code, 0, data)
+        self.assertNotIn("private", (Path(data["jobDir"]) / "round-1-prompt.md").read_text())
+
     def test_phase2_request_pending_corrupt_and_combined_payload(self):
         message = self.root / "message.txt"
         message.write_text("first", encoding="utf-8")
@@ -4105,12 +4415,15 @@ class TestAppServerBackendE2E(unittest.TestCase):
                 else:
                     result.write_bytes(content)
                 sha = record["resultSha256"] if reason == "digest_mismatch" else dc.compute_bytes_sha256(content or b"")
+                # Keep the index and record consistent to isolate file/schema corruption.
+                dc.atomic_write_json(directory / "round-1-record.json", dict(record, resultSha256=sha))
+                m["committedRounds"]["1"]["resultSha256"] = sha
                 dc.atomic_write_json(self.delegations / (job + ".json"), dict(
                     m, committedResultSha256=sha, state="blocked" if reason == "status_mismatch" else "done"))
                 rc, data = self._run_cli("wait", job)
                 self.assertEqual(rc, 1, data)
                 self.assertIsNone(data["result"])
-                self.assertEqual(data["resultIntegrity"], reason)
+                self.assertEqual(data["resultIntegrity"], "error" if reason == "digest_mismatch" else reason)
                 self.assertTrue(data["resultIntegrityError"])
         dc.update_manifest_locked(self.delegations, job, lambda d: dict(d, runId="newer"))
         self.assertEqual(self._run_cli("wait", job)[0], 2)
@@ -9526,6 +9839,9 @@ class TestRepeatedFileEditsTelemetry(unittest.TestCase):
         if changed_files is not None:
             m["changedFiles"] = changed_files
         if legacy_result_files is not None:
+            # Genuine legacy manifests predate fenced v2 commits.
+            m.pop("runId")
+            m.pop("committedResultRunId")
             res_payload = {
                 "status": state,
                 "summary": "ok",
@@ -10048,15 +10364,15 @@ class TestReadonlyModeAndCleanupCLI(unittest.TestCase):
             )
             self.assertEqual(rc_r3, 0, ro3)
             rc_tk3, tk3 = self._run_cli("takeover", ro3["jobId"])
-            self.assertEqual(rc_tk3, 0, tk3)
-            self.assertEqual(tk3["state"], "human_takeover")
+            self.assertEqual(rc_tk3, 2, tk3)
+            self.assertEqual(tk3["error"], "repo_locked")
             lock_after_takeover = dc.read_json_file(lock_path)
             assert lock_after_takeover is not None
             self.assertEqual(lock_after_takeover["writer"]["jobId"], writer_id)
 
-            self.assertNotIn(ro3["jobId"], lock_after_takeover["readers"])
-            self.assertEqual(lock_after_takeover["takeover"]["jobId"], ro3["jobId"])
-            self.assertEqual(self._run_cli("handback", ro3["jobId"])[0], 0)
+            self.assertIn(ro3["jobId"], lock_after_takeover["readers"])
+            self.assertIsNone(lock_after_takeover["takeover"])
+            self.assertEqual(self._run_cli("cancel", ro3["jobId"])[0], 0)
 
             # 6. Crashed readonly job reconciled via reconcile_manifest_liveness MUST NOT touch writer lock!
             crashed_ro = "cdx-20261220-090000-rodead"

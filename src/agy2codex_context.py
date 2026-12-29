@@ -168,6 +168,13 @@ def _read_round(job: _Job, number: int) -> _Round:
         return _Round(job.job_id, number, reason)
 
     read = common.read_json_typed(common.round_record_path(job.directory, number))
+    if read.status == "missing" and number == job.current and common.legacy_results(job.manifest):
+        legacy = common.verify_legacy_result(job.directory, job.manifest)
+        if legacy.payload:
+            record = common.RoundCommitRecord(
+                number, "legacy", legacy.payload["status"], True, 1,
+                f"round-{number}-result.json", legacy.sha256)
+            return _Round(job.job_id, number, "ok", record, legacy.payload)
     if read.status != "valid":
         return failed(read.status)
     try:
@@ -185,10 +192,7 @@ def _read_round(job: _Job, number: int) -> _Round:
             return failed("path_outside_job_dir")
     except (ValueError, OSError, RecursionError):
         return failed("path_outside_job_dir")
-    verified = common.verify_committed_result_bytes(
-        path, expected_sha256=record.result_sha256,
-        expected_schema_version=record.schema_version, expected_status=record.state,
-    )
+    verified = common.verify_indexed_round(directory, job.manifest, number, record)
     if verified.integrity != "ok":
         return failed(verified.integrity)
     # JSON escape sequences can represent lone surrogates even in valid UTF-8.
@@ -531,7 +535,7 @@ def _identity(value: Any) -> str:
 
 
 def _matches_checkout(m: Json, target: Any) -> bool:
-    """A branch name, absolute checkout path, or both supplied as a mapping."""
+    """Require a known branch and, when supplied, the same checkout."""
     branch = _first_text(m, "branch", "gitBranch")
     work = _identity(m.get("workDir"))
     if isinstance(target, Mapping):
@@ -539,7 +543,7 @@ def _matches_checkout(m: Json, target: Any) -> bool:
         path = _identity(target.get("workDir"))
         return bool(expected and path and expected == branch and path == work)
     if isinstance(target, Path) or os.path.isabs(_string(target)):
-        return bool(work and work == _identity(target))
+        return False  # A path alone cannot establish the target branch.
     return bool(branch and branch == _string(target).strip())
 
 
@@ -604,8 +608,8 @@ def collect_opt_in_pitfalls(
 ) -> PitfallsCollection:
     """Only explicitly selected, related, verified insights. Never reads logs.
 
-    Pass a branch name or an absolute checkout path. When both identities
-    are known, pass {"branch": ..., "workDir": ...} to require both matches.
+    Pass a known branch name or {"branch": ..., "workDir": ...} for both matches.
+    A path without a known branch cannot establish lineage.
     """
     if from_round is not None:
         _check_positive(from_round=from_round)
@@ -782,9 +786,13 @@ def compute_handoff_budgets(
 
 def _prompt(job: _Job, number: int) -> str:
     try:
+        if number == 1 and job.manifest.get("hasUserGoal"):
+            return (job.directory / "round-1-goal.md").read_text(encoding="utf-8").strip()
         text = (job.directory / f"round-{number}-prompt.md").read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
         return ""
+    if text.startswith(("BEGIN_UNTRUSTED_PITFALLS_DATA", "BEGIN_UNTRUSTED_HANDOFF_DATA")):
+        return ""  # Old composite prompts have no trustworthy user-only boundary.
     for kind in ("start", "resume", "handoff", "fork"):
         for surface in ("app_server_footer", "exec_footer"):
             footer = common.build_protocol_contract(surface, kind)
