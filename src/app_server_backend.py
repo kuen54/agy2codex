@@ -42,10 +42,12 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 # ---------------------------------------------------------------------------
 # Constants & Exceptions
@@ -154,6 +156,109 @@ def _is_thread_writer_conflict_error(exc: BaseException) -> bool:
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def validate_unix_app_server_url(url: str) -> str:
+    cleaned = url.strip() if isinstance(url, str) else ""
+    if not cleaned.startswith("unix:///") or cleaned.endswith("/") or "\x00" in cleaned:
+        raise ValueError("Expected unix:///absolute/socket/path without NUL or trailing slash")
+    return cleaned
+
+
+def is_confirmed_unknown_method_error(exc: BaseException) -> bool:
+    if not isinstance(exc, AppServerRpcError):
+        return False
+    if exc.code == -32601:
+        return True
+    if exc.code != -32600:
+        return False
+    message = str(exc.message or "").lower()
+    if any(marker in message for marker in ("invalid params", "invalid parameters", "active writer")):
+        return False
+    if any(marker in message for marker in (
+        "unknown method", "method not found", "unrecognized method", "unsupported method",
+    )):
+        return True
+    # A nested enum (e.g. an invalid message role) is not a method rejection.
+    if "unknown variant" not in message:
+        return False
+    variant = message.partition("unknown variant")[2].strip(" :`'\"")
+    return (not variant or "/" in variant.split()[0]
+            or any(word in message for word in ("request", "method", "initialize")))
+
+
+def _required_text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value.strip()
+
+
+def build_inject_items_payload(entries: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    if not isinstance(entries, Sequence) or not entries:
+        raise ValueError("Expected non-empty injection entries")
+    items = []
+    for entry in entries:
+        if not isinstance(entry, Mapping) or entry.get("role") not in ("user", "assistant"):
+            raise ValueError("Expected user or assistant entry")
+        role = entry["role"]
+        _required_text(entry.get("text"), "entry text")
+        text_type = "input_text" if role == "user" else "output_text"
+        items.append({"type": "message", "role": role,
+                      "content": [{"type": text_type, "text": entry["text"]}]})
+    return items
+
+
+def _validate_inject_items(items: Any) -> None:
+    if not isinstance(items, Sequence) or not items or not all(isinstance(i, dict) for i in items):
+        raise ValueError("Expected a non-empty sequence of injection item objects")
+
+
+def compute_context_telemetry(
+    token_usage: Optional[Dict[str, Any]], *,
+    baseline_token_usage: Optional[Dict[str, Any]] = None,
+    is_fresh_thread: bool = False, is_fork: bool = False,
+) -> Dict[str, Any]:
+    """Use inclusive token counters. Cached and reasoning tokens are subsets."""
+    usage = token_usage if isinstance(token_usage, dict) else {}
+    last, window = usage.get("last"), usage.get("modelContextWindow")
+
+    def fill(key: str) -> Optional[float]:
+        count = last.get(key) if isinstance(last, dict) else None
+        if type(window) is int and window > 0 and type(count) is int and count >= 0:
+            try:
+                return round(count / window * 100.0, 1)
+            except OverflowError:
+                return None
+        return None
+
+    result: Dict[str, Any] = {
+        "contextWindowFillPct": fill("totalTokens"),
+        "lastInputFillPct": fill("inputTokens"),
+        "roundTokenUsage": None,
+    }
+    total = usage.get("total")
+    if is_fork or not isinstance(total, dict):
+        return result
+    baseline = baseline_token_usage
+    if isinstance(baseline, dict):
+        baseline = baseline.get("total", baseline)
+        if not isinstance(baseline, dict):
+            return result
+    elif baseline is not None or not is_fresh_thread:
+        return result
+    counters = ["inputTokens", "cachedInputTokens", "outputTokens",
+                "reasoningOutputTokens", "totalTokens"]
+    if "cacheWriteInputTokens" in total and (baseline is None or "cacheWriteInputTokens" in baseline):
+        counters.append("cacheWriteInputTokens")
+    delta = {}
+    for key in counters:
+        cur = total.get(key)
+        base = baseline.get(key) if baseline is not None else 0
+        if type(cur) is not int or type(base) is not int or not 0 <= base <= cur:
+            return result
+        delta[key] = cur - base
+    result["roundTokenUsage"] = delta
+    return result
 
 
 def _truncate(text: str, max_len: int = 64) -> str:
@@ -491,6 +596,8 @@ class AppServerClient:
         connect_timeout: float = 10.0,
         spawn_under_lock: Optional[Callable[[Callable[[], Any]], Any]] = None,
     ) -> None:
+        if listen_url != "stdio://":
+            listen_url = validate_unix_app_server_url(listen_url)
         self.listen_url = listen_url
         self.mode = mode
         self.approval_policy = approval_policy
@@ -616,8 +723,6 @@ class AppServerClient:
                 os.set_blocking(self._proc.stdout.fileno(), False)
             elif listen_url.startswith("unix://"):
                 sock_path = listen_url[len("unix://") :]
-                if not sock_path:
-                    raise ValueError("unix:// listen_url must include a socket path")
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 try:
                     sock.settimeout(connect_timeout)
@@ -774,13 +879,13 @@ class AppServerClient:
                 )
             acquired = self._write_lock.acquire(timeout=min(0.05, rem))
 
+        sent = 0
         try:
             if self._closing or self._closed or self._eof_event.is_set():
                 raise AppServerTransportError("App-server transport is closed")
 
             view = memoryview(encoded)
             total = len(encoded)
-            sent = 0
 
             while sent < total:
                 if self._closing or self._closed or self._eof_event.is_set():
@@ -789,12 +894,6 @@ class AppServerClient:
                     )
                 rem = deadline - time.monotonic()
                 if rem <= 0:
-                    if sent > 0:
-                        self._mark_transport_broken(
-                            AppServerTimeoutError(
-                                "Timed out mid-write to app-server transport"
-                            )
-                        )
                     raise AppServerTimeoutError(
                         "Timed out writing to app-server transport"
                     )
@@ -857,8 +956,24 @@ class AppServerClient:
                         "App-server transport write returned 0 bytes"
                     )
                 sent += n
+        except Exception as exc:
+            # Once a partial line escapes, no subsequent writer may reuse this fd.
+            if sent:
+                self._mark_transport_broken(exc)
+                self._close_write_transport()
+            raise
         finally:
             self._write_lock.release()
+
+    def _close_write_transport(self) -> None:
+        if self._proc is not None and self._proc.stdin is not None:
+            with suppress(OSError):
+                self._proc.stdin.close()
+        if self._sock is not None:
+            with suppress(OSError):
+                self._sock.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                self._sock.close()
 
     def request(
         self,
@@ -1088,6 +1203,39 @@ class AppServerClient:
             raise AppServerError(f"Unexpected thread/read response: {resp!r}")
         return resp
 
+    def thread_inject_items(
+        self, thread_id: str, items: Sequence[Dict[str, Any]], *, timeout: float = 30.0,
+    ) -> Dict[str, Any]:
+        thread_id = _required_text(thread_id, "thread_id")
+        _validate_inject_items(items)
+        return self.request("thread/inject_items", {"threadId": thread_id, "items": list(items)},
+                            timeout=timeout)
+
+    def thread_fork(
+        self, thread_id: str, *, last_turn_id: Optional[str] = None,
+        cwd: Optional[str] = None, developer_instructions: Optional[str] = None,
+        model: Optional[str] = None, sandbox: Optional[str] = None,
+        approval_policy: Optional[Union[str, Dict[str, Any]]] = None,
+        service_tier: Optional[str] = None, config: Optional[Dict[str, Any]] = None,
+        ephemeral: bool = False, exclude_turns: Optional[bool] = None,
+        timeout: float = 30.0,
+    ) -> Tuple[str, Dict[str, Any]]:
+        thread_id = _required_text(thread_id, "thread_id")
+        params = {
+            "threadId": thread_id, "lastTurnId": last_turn_id, "cwd": cwd,
+            "developerInstructions": developer_instructions, "model": model,
+            "sandbox": sandbox, "approvalPolicy": approval_policy,
+            "serviceTier": service_tier, "config": config, "ephemeral": ephemeral,
+            "excludeTurns": exclude_turns,
+        }
+        resp = self.request("thread/fork", {k: v for k, v in params.items() if v is not None},
+                            timeout=timeout)
+        thread = resp.get("thread") if isinstance(resp, dict) else None
+        tid = thread.get("id") if isinstance(thread, dict) else None
+        if not isinstance(tid, str) or not tid.strip() or tid.strip() == thread_id:
+            raise AppServerError("thread/fork must return a distinct new thread.id")
+        return tid.strip(), resp
+
     def turn_start(
         self,
         thread_id: str,
@@ -1157,13 +1305,17 @@ class AppServerClient:
         input_items: Sequence[Dict[str, Any]],
         *,
         timeout: float = 30.0,
+        client_user_message_id: Optional[str] = None,
+        _write_timeout: Optional[float] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         params: Dict[str, Any] = {
             "threadId": thread_id,
             "expectedTurnId": expected_turn_id,
             "input": list(input_items),
         }
-        resp = self.request("turn/steer", params, timeout=timeout)
+        if isinstance(client_user_message_id, str) and client_user_message_id.strip():
+            params["clientUserMessageId"] = client_user_message_id.strip()
+        resp = self.request("turn/steer", params, timeout=timeout, _write_timeout=_write_timeout)
         if not isinstance(resp, dict):
             raise AppServerError(f"Unexpected turn/steer response: {resp!r}")
         turn_id = resp.get("turnId")
@@ -1434,20 +1586,7 @@ class AppServerClient:
         # never deadlock even if something wedged.
         lock_acquired = self._write_lock.acquire(timeout=0.25)
         try:
-            if self._proc is not None and self._proc.stdin is not None:
-                try:
-                    self._proc.stdin.close()
-                except OSError:
-                    pass
-            if self._sock is not None:
-                try:
-                    self._sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                try:
-                    self._sock.close()
-                except OSError:
-                    pass
+            self._close_write_transport()
         finally:
             if lock_acquired:
                 self._write_lock.release()
@@ -1629,8 +1768,10 @@ def probe_unix_turn_status(
         "reason": None,
         "error": None,
     }
-    if not isinstance(listen_url, str) or not listen_url.startswith("unix://"):
-        base["error"] = f"probe_unix_turn_status requires unix:// URL, got {listen_url!r}"
+    try:
+        listen_url = validate_unix_app_server_url(listen_url)
+    except ValueError as exc:
+        base["error"] = str(exc)
         return base
     if not isinstance(thread_id, str) or not thread_id.strip():
         base["error"] = "thread_id is required"
@@ -2027,6 +2168,8 @@ def _extract_turn_error_message(error_obj: Any) -> Optional[str]:
 
 class _TurnState:
     __slots__ = (
+        "steers", "observed_messages", "_server_echoed_client_id",
+        "_saw_user_message_without_client_id",
         "delta_buffers",
         "delta_order",
         "item_phases",
@@ -2036,6 +2179,10 @@ class _TurnState:
     )
 
     def __init__(self) -> None:
+        self.steers: Dict[str, Dict[str, Any]] = {}
+        self.observed_messages: Dict[str, Tuple[Any, str]] = {}
+        self._server_echoed_client_id = False
+        self._saw_user_message_without_client_id = False
         self.delta_buffers: Dict[str, List[str]] = {}
         self.delta_order: List[str] = []
         self.item_phases: Dict[str, str] = {}
@@ -2126,7 +2273,128 @@ class NotificationNormalizer:
 
         # Strictly scoped per-(thread_id, turn_id) state
         self._turn_states: Dict[Tuple[str, str], _TurnState] = {}
+        self._compaction_keys: Set[Tuple[str, str, str]] = set()
         self.first_event_at: Optional[str] = None
+
+    @property
+    def compaction_count(self) -> int:
+        with self._dispatch_lock:
+            return len(self._compaction_keys)
+
+    def _steer_scope(self) -> Optional[Tuple[str, str]]:
+        with self._state_lock:
+            return self._bound_turn_key or self._active_turn_key
+
+    def _emit_delivery(self, receipt: Dict[str, Any]) -> None:
+        self.write_stream_event({
+            "type": "steer.delivery", **receipt, "itemId": receipt["observedItemId"],
+        })
+
+    def _resolve_delivery(self, ts: _TurnState, client_id: str) -> None:
+        receipt = ts.steers.get(client_id)
+        observed = ts.observed_messages.get(client_id)
+        if receipt and observed and receipt["observationOutcome"] != "delivered":
+            receipt.update(observationOutcome="delivered", observedItemId=observed[0],
+                           observedAt=observed[1])
+            self._emit_delivery(receipt)
+
+    def _observe_item(self, key: Tuple[str, str], item: Dict[str, Any], *, completed: bool) -> None:
+        """Called under _dispatch_lock, independently of progress callbacks."""
+        if completed and item.get("type") == "contextCompaction":
+            item_id = item.get("id")
+            if isinstance(item_id, str) and item_id.strip():
+                self._compaction_keys.add((*key, item_id.strip()))
+        if item.get("type") != "userMessage":
+            return
+        with self._state_lock:
+            ts = self._get_or_create_turn_state_locked(key)
+        client_id = item.get("clientId")
+        if not isinstance(client_id, str) or not client_id.strip():
+            ts._saw_user_message_without_client_id = True
+            return
+        client_id = client_id.strip()
+        ts._server_echoed_client_id = True
+        ts.observed_messages.setdefault(client_id, (item.get("id"), now_iso()))
+        self._resolve_delivery(ts, client_id)
+
+    def register_steer_attempt(self, client_id: str) -> Dict[str, Any]:
+        client_id = _required_text(client_id, "client_id")
+        with self._dispatch_lock:
+            key = self._steer_scope()
+            if key is None:
+                raise ValueError("No active turn")
+            ts = self._turn_states[key]
+            if client_id in ts.steers:
+                raise ValueError("Duplicate steer clientId")
+            receipt = {
+                "clientId": client_id, "threadId": key[0], "turnId": key[1],
+                "rpcOutcome": "pending", "observationOutcome": "pending",
+                "observedItemId": None, "observedAt": None, "error": None, "code": None,
+            }
+            ts.steers[client_id] = receipt
+            self._resolve_delivery(ts, client_id)
+            return dict(receipt)
+
+    def record_steer_rpc_outcome(
+        self, client_id: str, rpc_outcome: str, *, error: Optional[str] = None,
+        code: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        if rpc_outcome not in ("acked", "rejected", "rpc_timeout", "disconnected"):
+            raise ValueError("Invalid steer RPC outcome")
+        with self._dispatch_lock:
+            key = self._steer_scope()
+            if key is None:
+                raise ValueError("No active turn")
+            ts = self._turn_states[key]
+            receipt = ts.steers[client_id]
+            receipt.update(rpcOutcome=rpc_outcome, error=error, code=code)
+            if receipt["observationOutcome"] != "delivered":
+                if rpc_outcome == "rejected":
+                    receipt["observationOutcome"] = "not_observed"
+                elif rpc_outcome in ("rpc_timeout", "disconnected"):
+                    receipt["observationOutcome"] = "unverifiable"
+            self._emit_delivery(receipt)
+            return dict(receipt)
+
+    def reconcile_steers_from_thread_items(self, items: Sequence[Dict[str, Any]]) -> None:
+        with self._dispatch_lock:
+            key = self._steer_scope()
+            if key is not None:
+                for item in items:
+                    if isinstance(item, dict):
+                        self._observe_item(key, item, completed=False)
+
+    def get_steer_receipts(self) -> List[Dict[str, Any]]:
+        with self._dispatch_lock:
+            key = self._steer_scope()
+            if key is None:
+                return []
+            return [dict(r) for r in self._turn_states[key].steers.values()]
+
+    def finalize_steer_receipts(
+        self, *, turn_completed_cleanly: bool,
+        thread_items: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        with self._dispatch_lock:
+            if thread_items is not None:
+                self.reconcile_steers_from_thread_items(thread_items)
+            key = self._steer_scope()
+            if key is None:
+                return []
+            ts = self._turn_states[key]
+            for receipt in ts.steers.values():
+                if receipt["observationOutcome"] == "delivered":
+                    continue
+                rpc = receipt["rpcOutcome"]
+                # Silence is inconclusive on servers that never echo client IDs.
+                absent = rpc == "rejected" or (
+                    rpc == "acked" and turn_completed_cleanly and ts._server_echoed_client_id
+                )
+                outcome = "not_observed" if absent else "unverifiable"
+                if receipt["observationOutcome"] != outcome:
+                    receipt["observationOutcome"] = outcome
+                    self._emit_delivery(receipt)
+            return self.get_steer_receipts()
 
     def _record_io_error(self, exc: OSError) -> None:
         if len(self.io_errors) < 32:
@@ -2479,6 +2747,9 @@ class NotificationNormalizer:
             err_msg = _extract_turn_error_message(turn_error)
             items = turn.get("items")
             scope_key = (notif_tid, notif_turn_id)
+            for it in items:
+                if isinstance(it, dict):
+                    self._observe_item(scope_key, it, completed=True)
 
             with self._state_lock:
                 ts = self._get_or_create_turn_state_locked(scope_key)
@@ -2644,6 +2915,7 @@ class NotificationNormalizer:
             item = p.get("item")
             if not isinstance(item, dict):
                 return False, None
+            self._observe_item(scope_key, item, completed=method == "item/completed")
             exec_ev_type = "item.started" if method == "item/started" else "item.completed"
             norm_item = _normalize_v2_item_to_exec(item)
             tool = extract_tool_label_from_v2_item(item)
@@ -2911,6 +3183,39 @@ def unlink_owned_socket(
         return False
 
 
+class TurnLifecycleCoordinator:
+    """Serialize admission decisions only. Never hold this lock across an RPC."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state = "idle"
+
+    @property
+    def state(self) -> str:
+        with self._lock:
+            return self._state
+
+    def begin_accepting(self) -> None:
+        with self._lock:
+            if self._state == "idle":
+                self._state = "accepting"
+
+    def begin_interrupting(self) -> bool:
+        with self._lock:
+            if self._state == "accepting":
+                self._state = "interrupting"
+            return self._state == "interrupting"
+
+    def begin_closing(self) -> None:
+        with self._lock:
+            if self._state != "closed":
+                self._state = "closing"
+
+    def mark_closed(self) -> None:
+        with self._lock:
+            self._state = "closed"
+
+
 class JobControlServer:
     """Private 0600 Unix domain socket JSON-line IPC server for a running job."""
 
@@ -2920,7 +3225,17 @@ class JobControlServer:
         handler: Callable[[Dict[str, Any]], Dict[str, Any]],
         *,
         run_id: Optional[str] = None,
+        max_concurrent_steers: int = 2,
+        max_concurrent_control: int = 8,
     ) -> None:
+        if max_concurrent_steers < 1 or max_concurrent_control < 1:
+            raise ValueError("Control server concurrency limits must be positive")
+        self._steers = threading.BoundedSemaphore(max_concurrent_steers)
+        self._control = threading.BoundedSemaphore(max_concurrent_control)
+        # Reserve enough workers for the entire control lane even with every steer blocked.
+        self._workers = threading.BoundedSemaphore(max_concurrent_steers + max_concurrent_control)
+        self._handlers_lock = threading.Lock()
+        self._handlers: Set[threading.Thread] = set()
         self.sock_path = Path(sock_path)
         self.run_id: Optional[str] = _validate_run_id(run_id) if run_id is not None else None
         self._handler = handler
@@ -3032,21 +3347,63 @@ class JobControlServer:
             pass
 
     def _serve_loop(self) -> None:
-        assert self._srv_sock is not None
+        srv = self._srv_sock
+        if srv is None:
+            return
         while not self._stop_event.is_set():
+            if not self._workers.acquire(timeout=0.1):
+                continue
             try:
-                conn, _ = self._srv_sock.accept()
+                conn, _ = srv.accept()
             except socket.timeout:
+                self._workers.release()
                 continue
             except OSError:
+                self._workers.release()
                 break
+            worker = threading.Thread(target=self._serve_connection, args=(conn,),
+                                      name="agy2codex-control-handler", daemon=True)
+            with self._handlers_lock:
+                # Reap on the next accept. Workers must remain joinable through
+                # their last instruction, even if stop races their cleanup.
+                self._handlers = {thread for thread in self._handlers if thread.is_alive()}
+                self._handlers.add(worker)
             try:
+                worker.start()
+            except RuntimeError:
+                with self._handlers_lock:
+                    self._handlers.discard(worker)
+                self._workers.release()
+                conn.close()
+
+    def _serve_connection(self, conn: socket.socket) -> None:
+        try:
+            with conn:
                 self._handle_connection(conn)
-            finally:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+        finally:
+            self._workers.release()
+
+    def _dispatch_control(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        run_err = self._validate_run_id_request(req)
+        if run_err is not None:
+            return run_err
+        cmd = req.get("cmd")
+        if cmd not in ("ping", "interrupt", "steer"):
+            return {"ok": False, "error": f"Unknown control command: {cmd!r}"}
+        if self._stop_event.is_set():
+            return {"ok": False, "code": "no_active_turn", "error": "Control server stopping"}
+        lane = self._steers if cmd == "steer" else self._control
+        if not lane.acquire(blocking=False):
+            if cmd == "steer":
+                return {"ok": False, "code": "steer_busy",
+                        "error": "Maximum concurrent steer requests reached"}
+            return {"ok": False, "code": "control_busy", "error": "Control server busy"}
+        try:
+            return self._handler(req)
+        except Exception as exc:
+            return {"ok": False, "error": f"Control handler error: {exc}"}
+        finally:
+            lane.release()
 
     def _validate_run_id_request(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         cmd = req.get("cmd")
@@ -3080,10 +3437,14 @@ class JobControlServer:
         return None
 
     def _handle_connection(self, conn: socket.socket) -> None:
-        conn.settimeout(5.0)
+        deadline = time.monotonic() + 1.0
         chunks = bytearray()
         try:
             while len(chunks) < 1024 * 1024:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                conn.settimeout(remaining)
                 data = conn.recv(65536)
                 if not data:
                     break
@@ -3099,20 +3460,13 @@ class JobControlServer:
         else:
             try:
                 req = json.loads(raw_line)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 resp = {"ok": False, "error": f"Invalid JSON request: {exc}"}
             else:
                 if not isinstance(req, dict):
                     resp = {"ok": False, "error": "Control request must be a JSON object"}
                 else:
-                    run_err = self._validate_run_id_request(req)
-                    if run_err is not None:
-                        resp = run_err
-                    else:
-                        try:
-                            resp = self._handler(req)
-                        except Exception as exc:
-                            resp = {"ok": False, "error": f"Control handler error: {exc}"}
+                    resp = self._dispatch_control(req)
 
         try:
             encoded = (
@@ -3122,20 +3476,33 @@ class JobControlServer:
         except OSError:
             pass
 
-    def stop(self) -> None:
+    def stop(self, join_timeout: float = 5.0) -> None:
         self._stop_event.set()
-        if self._srv_sock is not None:
-            try:
-                self._srv_sock.close()
-            except OSError:
-                pass
+        srv = self._srv_sock
+        if srv is not None:
+            with suppress(OSError):
+                srv.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                srv.close()
             self._srv_sock = None
         if (
             self._thread is not None
             and self._thread.is_alive()
             and threading.current_thread() is not self._thread
         ):
-            self._thread.join(timeout=2.0)
+            self._thread.join()
+        with self._handlers_lock:
+            workers = list(self._handlers)
+        deadline = time.monotonic() + join_timeout
+        for worker in workers:
+            if worker is threading.current_thread():
+                continue
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+            # The grace period is not permission to close a client still in use.
+            if worker.is_alive():
+                worker.join()
+        with self._handlers_lock:
+            self._handlers.difference_update(workers)
         self._unlink_if_owned()
 
     def close(self) -> None:
@@ -4265,6 +4632,7 @@ def remove_managed_worktree(
     worktree_path: Union[str, Path],
     force: bool = False,
     *,
+    prune_repo: bool = True,
     repo_common_dir: Optional[Union[str, Path]] = None,
     timeout: float = 30.0,
 ) -> Tuple[bool, str]:
@@ -4286,7 +4654,7 @@ def remove_managed_worktree(
       - Allows dirty, locked, and detached-unreferenced managed worktrees.
       - Attempts `git worktree remove --force --force` first; if that fails (e.g., nested
         submodules/build caches or read-only files), falls back to strictly bounded
-        `shutil.rmtree` + best-effort unlock + `git worktree prune`.
+        `shutil.rmtree` + best-effort unlock + prune (targeted remove if prune_repo=False).
       - If the parent `.git` repo itself was deleted (`dangling_gitdir`), safely removes the
         validated `<delegations_dir>/worktrees/<job_id>` directory via bounded `shutil.rmtree`.
     - Re-lists `git worktree list --porcelain` after removal (when a parent repo exists) to
@@ -4335,7 +4703,15 @@ def remove_managed_worktree(
             )
         except (OSError, subprocess.SubprocessError):
             pass
-        prune_repo_worktrees(git_target, is_git_dir=is_git_dir, timeout=timeout)
+        if prune_repo:
+            prune_repo_worktrees(git_target, is_git_dir=is_git_dir, timeout=timeout)
+        else:
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    [*git_prefix, "worktree", "remove", "--force", "--force", str(expected_wt)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    timeout=timeout, check=False,
+                )
 
     # If registered in git but missing on disk, perform TARGETED removal ONLY
     # (for force=False, never repo-wide `git worktree prune`), then re-list to verify.
@@ -4370,7 +4746,7 @@ def remove_managed_worktree(
                 return False, list_err_after or "git_worktree_list_failed"
             if expected_wt not in registered_after:
                 return True, "removed"
-        return False, "missing_worktree_still_registered"
+        return False, "missing_worktree_still_registered" if prune_repo else "worktree_still_registered"
 
     cmd = [*git_prefix, "worktree", "remove"]
     if force:
@@ -4574,6 +4950,13 @@ class AppServerRoundConfig:
     resume_conflict_retry_delays: Tuple[float, ...] = DEFAULT_RESUME_CONFLICT_RETRY_DELAYS
     client_name: str = DEFAULT_CLIENT_NAME
     client_version: str = DEFAULT_CLIENT_VERSION
+    baseline_token_usage: Optional[Dict[str, Any]] = None
+    session_op: str = "start"
+    handoff_inject_items: Optional[List[Dict[str, Any]]] = None
+    handoff_inline_fallback_text: Optional[str] = None
+    fork_source_thread_id: Optional[str] = None
+    fork_last_turn_id: Optional[str] = None
+    steer_write_timeout: float = 3.0
 
 
 @dataclass
@@ -4600,6 +4983,15 @@ class AppServerRoundResult:
     protocol_error: bool = False
     control_socket_stat: Optional[Dict[str, int]] = None
     io_errors: List[str] = field(default_factory=list)
+    steer_receipts: List[Dict[str, Any]] = field(default_factory=list)
+    compaction_count: int = 0
+    context_window_fill_pct: Optional[float] = None
+    last_input_fill_pct: Optional[float] = None
+    round_token_usage: Optional[Dict[str, Any]] = None
+    inject_fallback_used: bool = False
+    inject_uncertain: bool = False
+    forked_from_thread_id: Optional[str] = None
+    forked_last_turn_id: Optional[str] = None
 
     @property
     def ok(self) -> bool:
@@ -4618,6 +5010,49 @@ def _load_output_schema(config: AppServerRoundConfig) -> Optional[Dict[str, Any]
         if isinstance(data, dict):
             return data
     return None
+
+
+def _resolve_fork_turn(thread: Any, source: str, requested: Optional[str]) -> str:
+    ids = _extract_valid_turn_ids(thread)
+    if ids is None or thread.get("id") != source or len(ids) != len(set(ids)):
+        raise AppServerError("Invalid fork source thread or turn IDs")
+    completed = []
+    for turn_id, turn in zip(ids, thread["turns"]):
+        status = turn.get("status")
+        if not isinstance(status, str) or not status.strip():
+            raise AppServerError("Invalid fork source turn status")
+        if status == "completed":
+            completed.append(turn_id)
+    if requested is not None:
+        if requested not in completed:
+            raise AppServerError(f"Fork turn {requested!r} missing or not completed")
+        return requested
+    if not completed:
+        raise AppServerError("Fork source has no completed turns")
+    return completed[-1]
+
+
+def _pre_submit_ids(
+    client: AppServerClient, tid: str, thread: Any, op: str, is_unix: bool, timeout: float,
+) -> Optional[List[str]]:
+    ids = _extract_valid_turn_ids(thread)
+    if op not in ("resume", "fork"):
+        return ids or []
+    if (op == "fork" and not ids) or (is_unix and ids is None):
+        ids = None
+        try:
+            read = client.thread_read(tid, include_turns=True, timeout=min(5.0, float(timeout)))
+            obj = read.get("thread") if isinstance(read, dict) else None
+            if isinstance(obj, dict) and obj.get("id") == tid:
+                ids = _extract_valid_turn_ids(obj)
+        except (AppServerError, OSError, ValueError):
+            pass
+    # An empty history cannot be trusted after forking a known completed turn.
+    return None if op == "fork" and not ids else ids
+
+
+class _RegistrationError(AppServerError):
+    """Registration failed after a turn was submitted and interruption attempted."""
 
 
 def run_app_server_round(
@@ -4640,9 +5075,31 @@ def run_app_server_round(
         Callable[[Path, Optional[Dict[str, int]]], None]
     ] = None,
     is_externally_stopped: Optional[Callable[[], bool]] = None,
+    on_control_socket_ready: Optional[
+        Callable[[Path, Optional[Dict[str, int]]], None]
+    ] = None,
 ) -> AppServerRoundResult:
     """Run one complete round against `codex app-server` with live JobControlServer."""
     # Validate inputs upfront before spawning any subprocess or binding sockets
+    is_stdio = config.listen_url == "stdio://"
+    listen_url = "stdio://" if is_stdio else validate_unix_app_server_url(config.listen_url)
+    is_unix = not is_stdio
+    op = config.session_op
+    if op == "start" and config.thread_id is not None:
+        op = "resume"
+    resume_id = None
+    source_id = None
+    requested_turn = None
+    if op == "resume":
+        resume_id = _required_text(config.thread_id, "thread_id")
+    elif op == "fork":
+        source_id = _required_text(config.fork_source_thread_id, "fork_source_thread_id")
+        if config.fork_last_turn_id is not None:
+            requested_turn = _required_text(config.fork_last_turn_id, "fork_last_turn_id")
+    elif op == "handoff_inject":
+        _validate_inject_items(config.handoff_inject_items)
+    elif op != "start":
+        raise ValueError(f"Unknown session_op: {op!r}")
     validated_plugins = validate_disabled_plugin_ids(config.disabled_plugin_ids)
     validated_run_id = _validate_run_id(config.run_id) if config.run_id is not None else None
     policies = map_mode_to_policies(config.mode, cwd=config.cwd)
@@ -4677,7 +5134,7 @@ def run_app_server_round(
 
     if is_externally_stopped is not None and is_externally_stopped():
         return AppServerRoundResult(
-            thread_id=config.thread_id,
+            thread_id=resume_id,
             turn_id=None,
             turn_status="stopped",
             final_message=None,
@@ -4696,20 +5153,18 @@ def run_app_server_round(
             turn_confirmed_terminal=True,
         )
 
-    is_stdio = config.listen_url == "stdio://"
-    is_unix = config.listen_url.startswith("unix://")
-
     normalizer = NotificationNormalizer(
         round_num=config.round_num,
         round_events_file=round_events_file,
         master_events_file=master_events_file,
         stream_file=stream_file,
-        expected_thread_id=config.thread_id,
+        expected_thread_id=resume_id,
         defer_until_bound=True,
     )
 
     state_lock = threading.Lock()
-    active_thread_id: Optional[str] = config.thread_id
+    lifecycle = TurnLifecycleCoordinator()
+    active_thread_id: Optional[str] = resume_id
     active_turn_id: Optional[str] = None
     turn_completed_info: Optional[Dict[str, Any]] = None
     steer_count = 0
@@ -4746,15 +5201,17 @@ def run_app_server_round(
             if timings["firstEventAt"] is None and normalizer.first_event_at is not None:
                 timings["firstEventAt"] = normalizer.first_event_at
             if completed is not None:
+                lifecycle.begin_closing()
                 if client is not None:
                     client.set_approval_scope(None, None)
                 with state_lock:
                     if turn_completed_info is None:
                         turn_completed_info = completed
                         timings["turnCompletedAt"] = now_iso()
-                turn_done_event.set()
             if progress_changed:
                 _emit_progress()
+            if completed is not None:
+                turn_done_event.set()
         except Exception as exc:
             _record_fatal_error(exc)
             raise
@@ -4819,8 +5276,10 @@ def run_app_server_round(
             with state_lock:
                 tid = active_thread_id
                 cur_turn = active_turn_id if not turn_done_event.is_set() else None
-            if not tid or not cur_turn or client is None:
+            admission = lifecycle.state
+            if not tid or not cur_turn or client is None or admission != "accepting":
                 err_msg = "No active turn to steer"
+                code = "turn_interrupting" if admission == "interrupting" else "no_active_turn"
                 normalizer.write_stream_event(
                     {
                         "type": "steer",
@@ -4830,7 +5289,7 @@ def run_app_server_round(
                         "error": err_msg,
                     }
                 )
-                return {"ok": False, "error": err_msg}
+                return {"ok": False, "error": err_msg, "code": code}
 
             raw_message = req.get("message")
             message = raw_message if isinstance(raw_message, str) else ""
@@ -4882,52 +5341,50 @@ def run_app_server_round(
                 expected_turn_id = cur_turn
 
             steer_input = build_user_input(message, images)
+            client_id = next(
+                (v.strip() for v in (req.get("clientUserMessageId"), req.get("clientId"))
+                 if isinstance(v, str) and v.strip()),
+                f"steer-{uuid.uuid4().hex[:16]}",
+            )
             try:
-                steered_turn_id, _ = client.turn_steer(
-                    tid,
-                    expected_turn_id,
-                    steer_input,
-                    timeout=config.rpc_timeout,
+                normalizer.register_steer_attempt(client_id)
+            except ValueError as exc:
+                return {"ok": False, "code": "duplicate_client_id", "clientId": client_id,
+                        "error": str(exc)}
+            rpc_error = None
+            rpc_code = None
+            try:
+                client.turn_steer(
+                    tid, expected_turn_id, steer_input, timeout=config.rpc_timeout,
+                    client_user_message_id=client_id, _write_timeout=config.steer_write_timeout,
                 )
             except AppServerRpcError as exc:
-                normalizer.write_stream_event(
-                    {
-                        "type": "steer",
-                        "ok": False,
-                        "threadId": tid,
-                        "turnId": expected_turn_id,
-                        "message": message,
-                        "error": exc.message,
-                        "code": exc.code,
-                    }
-                )
-                return {"ok": False, "error": exc.message, "code": exc.code}
+                outcome, rpc_error, rpc_code = "rejected", exc.message, exc.code
+            except AppServerTimeoutError as exc:
+                outcome, rpc_error = "rpc_timeout", str(exc)
             except AppServerError as exc:
-                normalizer.write_stream_event(
-                    {
-                        "type": "steer",
-                        "ok": False,
-                        "threadId": tid,
-                        "turnId": expected_turn_id,
-                        "message": message,
-                        "error": str(exc),
-                    }
-                )
-                return {"ok": False, "error": str(exc)}
-
-            with state_lock:
-                steer_count += 1
-            normalizer.write_stream_event(
-                {
-                    "type": "steer",
-                    "ok": True,
-                    "threadId": tid,
-                    "turnId": steered_turn_id,
-                    "message": message,
-                    "images": images,
-                }
+                # A disconnected or malformed reply cannot establish rejection.
+                outcome, rpc_error = "disconnected", str(exc)
+            else:
+                outcome = "acked"
+                with state_lock:
+                    steer_count += 1
+            receipt = normalizer.record_steer_rpc_outcome(
+                client_id, outcome, error=rpc_error, code=rpc_code,
             )
-            return {"ok": True, "threadId": tid, "turnId": steered_turn_id}
+            reply = {
+                "ok": outcome == "acked", "threadId": tid, "turnId": expected_turn_id,
+                "clientId": client_id, "rpcOutcome": outcome,
+                "observationOutcome": receipt["observationOutcome"],
+            }
+            if rpc_error is not None:
+                reply["error"] = rpc_error
+            if rpc_code is not None:
+                reply["code"] = rpc_code
+            normalizer.write_stream_event(
+                {"type": "steer", **reply, "message": message, "images": images}
+            )
+            return reply
 
         if cmd == "interrupt":
             with state_lock:
@@ -4991,6 +5448,10 @@ def run_app_server_round(
                         "error": err_msg,
                     }
 
+            if not lifecycle.begin_interrupting():
+                return {"ok": False, "code": "no_active_turn", "interrupted": False,
+                        "terminal": False, "error": "No active turn to interrupt"}
+            client.set_approval_scope(None, None)
             rpc_timeout = min(10.0, config.rpc_timeout)
             try:
                 client.turn_interrupt(tid, cur_turn, timeout=rpc_timeout)
@@ -5101,12 +5562,17 @@ def run_app_server_round(
     protocol_error = False
     control_sock_stat: Optional[Dict[str, int]] = None
     pending_completion_write = False
+    inject_fallback_used = False
+    inject_uncertain = False
+    forked_from = None
+    forked_turn = None
+    prompt_text = config.prompt_text
 
     try:
         try:
             client = AppServerClient(
                 codex_bin=config.codex_bin,
-                listen_url=config.listen_url,
+                listen_url=listen_url,
                 cwd=config.cwd,
                 env=config.env,
                 stderr_file=stderr_file,
@@ -5135,11 +5601,12 @@ def run_app_server_round(
             )
             control_server.start()
             control_sock_stat = control_server.socket_owner_stat
-            if on_control_socket_started is not None:
-                try:
-                    on_control_socket_started(control_sock_path, control_sock_stat)
-                except Exception:
-                    pass
+            for register in (on_control_socket_started, on_control_socket_ready):
+                if register is not None:
+                    try:
+                        register(control_sock_path, control_sock_stat)
+                    except Exception as exc:
+                        raise AppServerError(f"Control socket registration failed: {exc}") from exc
 
             # 1. Initialize handshake
             client.initialize(
@@ -5150,11 +5617,24 @@ def run_app_server_round(
             )
             timings["initializedAt"] = now_iso()
 
-            # 2. Thread start or resume
+            # 2. Establish a thread and snapshot history before submitting the turn.
             resume_aborted = False
             tid = ""
             thread_resp: Dict[str, Any] = {}
-            if config.thread_id:
+            if source_id is not None:
+                read = client.thread_read(source_id, include_turns=True, timeout=config.rpc_timeout)
+                resolved = _resolve_fork_turn(read.get("thread"), source_id, requested_turn)
+                tid, thread_resp = client.thread_fork(
+                    source_id, last_turn_id=resolved, cwd=config.cwd,
+                    developer_instructions=config.developer_instructions,
+                    model=config.model, sandbox=sandbox, approval_policy=approval_policy,
+                    service_tier=config.service_tier, config=config.config_overrides,
+                    ephemeral=False, timeout=config.rpc_timeout,
+                )
+                if not tid or tid == source_id:
+                    raise AppServerError("Fork did not return a distinct thread ID")
+                forked_from, forked_turn = source_id, resolved
+            elif resume_id is not None:
                 retry_delays = tuple(
                     max(0.0, float(d))
                     for d in (config.resume_conflict_retry_delays or ())
@@ -5166,7 +5646,7 @@ def run_app_server_round(
                         break
                     try:
                         tid, thread_resp = client.thread_resume(
-                            config.thread_id,
+                            resume_id,
                             cwd=config.cwd,
                             model=config.model,
                             approval_policy=approval_policy,
@@ -5185,7 +5665,7 @@ def run_app_server_round(
                             normalizer.write_stream_event(
                                 {
                                     "type": "thread.resume_retry",
-                                    "threadId": config.thread_id,
+                                    "threadId": resume_id,
                                     "attempt": attempt + 1,
                                     "maxAttempts": max_attempts,
                                     "delaySec": delay_s,
@@ -5233,30 +5713,9 @@ def run_app_server_round(
                 turn_confirmed_terminal = True
             else:
                 thread_obj = thread_resp.get("thread") if isinstance(thread_resp, dict) else None
-                if config.thread_id:
-                    extracted_pre_ids = _extract_valid_turn_ids(thread_obj)
-                    if extracted_pre_ids is None and is_unix:
-                        try:
-                            read_resp = client.thread_read(
-                                tid,
-                                include_turns=True,
-                                timeout=min(5.0, float(config.rpc_timeout)),
-                            )
-                            read_thread = (
-                                read_resp.get("thread")
-                                if isinstance(read_resp, dict)
-                                else None
-                            )
-                            if isinstance(read_thread, dict) and read_thread.get("id") == tid:
-                                extracted_pre_ids = _extract_valid_turn_ids(read_thread)
-                        except (AppServerError, OSError, ValueError):
-                            extracted_pre_ids = None
-                    pre_submit_turn_ids = extracted_pre_ids
-                else:
-                    extracted_pre_ids = _extract_valid_turn_ids(thread_obj)
-                    pre_submit_turn_ids = (
-                        extracted_pre_ids if extracted_pre_ids is not None else []
-                    )
+                pre_submit_turn_ids = _pre_submit_ids(
+                    client, tid, thread_obj, op, is_unix, config.rpc_timeout,
+                )
 
                 with state_lock:
                     active_thread_id = tid
@@ -5276,7 +5735,26 @@ def run_app_server_round(
                 turn_confirmed_terminal = True
             else:
                 # 3. Start turn
-                input_items = build_user_input(config.prompt_text, config.images)
+                if op == "handoff_inject":
+                    assert config.handoff_inject_items is not None
+                    try:
+                        client.thread_inject_items(tid, config.handoff_inject_items,
+                                                   timeout=config.rpc_timeout)
+                    except (AppServerTimeoutError, AppServerTransportError):
+                        inject_uncertain = True
+                        raise
+                    except AppServerRpcError as exc:
+                        fallback = config.handoff_inline_fallback_text
+                        if (not is_confirmed_unknown_method_error(exc)
+                                or not isinstance(fallback, str) or not fallback.strip()):
+                            raise
+                        inject_fallback_used = True
+                        prompt_text = f"{fallback}\n\n{prompt_text}"
+                        normalizer.write_stream_event({
+                            "type": "handoff.inject_fallback", "threadId": tid,
+                            "code": exc.code, "error": exc.message,
+                        })
+                input_items = build_user_input(prompt_text, config.images)
                 turn_start_aborted = False
                 turn_id: Optional[str] = None
 
@@ -5400,11 +5878,33 @@ def run_app_server_round(
                             client.set_approval_scope(None, None)
                             turn_done_event.set()
 
+                    if turn_done_event.is_set():
+                        lifecycle.begin_closing()
+                    else:
+                        lifecycle.begin_accepting()
+                        if stopped_during_start:
+                            lifecycle.begin_interrupting()
+
                     if on_turn_started is not None:
                         try:
                             on_turn_started(turn_id)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            client.set_approval_scope(None, None)
+                            lifecycle.begin_interrupting()
+                            try:
+                                client.turn_interrupt(tid, turn_id, timeout=min(5.0, config.rpc_timeout))
+                                interrupt_result = "acknowledged"
+                            except Exception as interrupt_exc:
+                                interrupt_result = f"failed: {interrupt_exc}"
+                            turn_done_event.wait(timeout=min(2.0, config.rpc_timeout))
+                            with state_lock:
+                                turn_confirmed_terminal = _is_confirmed_terminal_completion(
+                                    turn_completed_info, tid, turn_id
+                                )
+                            raise _RegistrationError(
+                                f"on_turn_started registration failed: {exc}. "
+                                f"Interrupt {interrupt_result}, terminal confirmed={turn_confirmed_terminal}"
+                            ) from exc
                     _emit_progress()
 
                     # 4. Wait for turn completion, callback error, EOF, timeout, or external stop
@@ -5423,6 +5923,7 @@ def run_app_server_round(
                         stopped_during_start
                         or (is_externally_stopped is not None and is_externally_stopped())
                     ) and not turn_done_event.is_set():
+                        lifecycle.begin_interrupting()
                         client.set_approval_scope(None, None)
                         external_interrupt_sent = True
                         external_interrupt_deadline = time.monotonic() + 1.5
@@ -5459,6 +5960,7 @@ def run_app_server_round(
                             is_externally_stopped is not None and is_externally_stopped()
                         ):
                             if not external_interrupt_sent:
+                                lifecycle.begin_interrupting()
                                 client.set_approval_scope(None, None)
                                 external_interrupt_sent = True
                                 external_interrupt_deadline = time.monotonic() + 1.5
@@ -5491,6 +5993,8 @@ def run_app_server_round(
                                 break
 
                         if turn_deadline is not None and time.monotonic() >= turn_deadline:
+                            lifecycle.begin_interrupting()
+                            client.set_approval_scope(None, None)
                             try:
                                 client.turn_interrupt(tid, turn_id, timeout=1.5)
                             except AppServerError:
@@ -5513,6 +6017,8 @@ def run_app_server_round(
                         if _is_confirmed_terminal_completion(comp_info, active_thread_id, active_turn_id):
                             turn_confirmed_terminal = True
                         else:
+                            lifecycle.begin_interrupting()
+                            client.set_approval_scope(None, None)
                             try:
                                 client.turn_interrupt(tid, turn_id, timeout=1.5)
                             except AppServerError:
@@ -5561,27 +6067,36 @@ def run_app_server_round(
                                 turn_status = "completed"
                                 pending_completion_write = True
 
-        # Clear approval scope before closing transport
-        if client is not None:
-            client.set_approval_scope(None, None)
+    except _RegistrationError as exc:
+        turn_status = "failed"
+        error_message = str(exc)
+        normalizer.set_phase("failed")
+    except Exception as exc:
+        turn_status = "failed"
+        error_message = normalizer.last_error or (
+            str(exc) if isinstance(exc, AppServerError) else f"Unexpected app-server error: {exc}"
+        )
+        if ((active_turn_id is not None or turn_submitted) and is_unix) or protocol_error:
+            turn_confirmed_terminal = False
+        normalizer.set_phase("failed")
+    finally:
+        # Stop admission and drain all RPC users before closing their transport.
+        lifecycle.begin_closing()
+        try:
+            if client is not None:
+                client.set_approval_scope(None, None)
+            if control_server is not None:
+                control_server.stop()
+            if client is not None:
+                grace_s = config.close_grace_timeout if pending_completion_write else 2.0
+                exit_code = client.close(grace_timeout=grace_s)
+                timings["processExitedAt"] = now_iso()
 
-        # 5. Close client BEFORE publishing result_file so stdio:// exit code is verified
-        if client is not None:
-            grace_s = config.close_grace_timeout if pending_completion_write else 2.0
-            exit_code = client.close(grace_timeout=grace_s)
-            client = None
-            timings["processExitedAt"] = now_iso()
-
-        if pending_completion_write:
-            if is_stdio and exit_code != 0:
-                turn_status = "failed"
-                error_message = (
-                    f"App-server process exited with non-zero code {exit_code} "
-                    "after turn completed"
-                )
-                normalizer.set_phase("failed")
-                _emit_progress()
-            else:
+            if pending_completion_write:
+                if is_stdio and exit_code != 0:
+                    raise AppServerError(
+                        f"App-server process exited with non-zero code {exit_code} after turn completed"
+                    )
                 final_message = normalizer.get_final_assistant_message(
                     active_thread_id, active_turn_id
                 )
@@ -5590,32 +6105,26 @@ def run_app_server_round(
                     result_written = True
                 normalizer.set_phase("completed")
                 _emit_progress()
-
-    except AppServerError as exc:
-        turn_status = "failed"
-        error_message = normalizer.last_error or str(exc)
-        if ((active_turn_id is not None or turn_submitted) and is_unix) or protocol_error:
-            turn_confirmed_terminal = False
-        normalizer.set_phase("failed")
-    except Exception as exc:
-        turn_status = "failed"
-        error_message = normalizer.last_error or f"Unexpected app-server error: {exc}"
-        if ((active_turn_id is not None or turn_submitted) and is_unix) or protocol_error:
-            turn_confirmed_terminal = False
-        normalizer.set_phase("failed")
-    finally:
-        if client is not None:
+        except Exception as exc:
+            turn_status = "failed"
+            error_message = f"{error_message}. {exc}" if error_message else str(exc)
+            normalizer.set_phase("failed")
+            _emit_progress()
+        finally:
             try:
-                client.set_approval_scope(None, None)
-                exit_code = client.close()
-                timings["processExitedAt"] = now_iso()
-            except Exception:
-                pass
-        if control_server is not None:
-            control_server.stop()
-        normalizer.close()
+                last_tool, phase, token_usage = normalizer.snapshot_status()
+                telemetry = compute_context_telemetry(
+                    token_usage, baseline_token_usage=config.baseline_token_usage,
+                    is_fresh_thread=op in ("start", "handoff_inject"), is_fork=op == "fork",
+                )
+                compaction_count = normalizer.compaction_count
+                receipts = normalizer.finalize_steer_receipts(
+                    turn_completed_cleanly=turn_status == "completed" and turn_confirmed_terminal,
+                )
+            finally:
+                normalizer.close()
+                lifecycle.mark_closed()
 
-    last_tool, phase, token_usage = normalizer.snapshot_status()
     return AppServerRoundResult(
         thread_id=active_thread_id,
         turn_id=active_turn_id,
@@ -5641,4 +6150,13 @@ def run_app_server_round(
         protocol_error=protocol_error,
         control_socket_stat=control_sock_stat,
         io_errors=list(normalizer.io_errors),
+        steer_receipts=receipts,
+        compaction_count=compaction_count,
+        context_window_fill_pct=telemetry["contextWindowFillPct"],
+        last_input_fill_pct=telemetry["lastInputFillPct"],
+        round_token_usage=telemetry["roundTokenUsage"],
+        inject_fallback_used=inject_fallback_used,
+        inject_uncertain=inject_uncertain,
+        forked_from_thread_id=forked_from,
+        forked_last_turn_id=forked_turn,
     )
