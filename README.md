@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <a href="#why-hybrid-model-orchestration">Why Hybrid</a> ·
+  <a href="#why-agy2codex">Why agy2codex</a> ·
   <a href="#the-4-engineering-pillars">The 4 Pillars</a> ·
   <a href="#cross-model-context-engineering">Context Primitives</a> ·
   <a href="#how-agy2codex-compares">Comparison</a> ·
@@ -62,18 +62,21 @@
 
 ---
 
-## Why Hybrid-Model Orchestration?
+<a id="why-agy2codex"></a>
 
-No single model is best at every phase of software engineering. `agy2codex` is built on three hard-won observations from running multi-hour agentic refactors in production:
+## Why agy2codex? / 为什么做 agy2codex？
 
-1. **Separate the Brain from the Hands / 把「懂意图的长程大脑」和「抠细节的严谨双手」分开**
-   - **`gpt-6.3-astra` (Codex)** shines at UI taste, tight production code, and defensive edge-case engineering — but over long conversational sessions its intent alignment tends to drift. It thrives as a **scoped execution subagent**, not as the primary chat partner.
-   - **`agy` + Gemini Neon** excels at holding a 1M-token big picture, tracking user intent, decomposing parallel DAGs, running **peer-to-peer Swarms**, and independently verifying diffs.
-2. **Speed Comes from Safe Parallelism — Never from Downgrading Reasoning / 提速只能靠安全并发，绝不靠降智**
-   - Single-thread `gpt-6.3-astra` outputs at ~35 tok/s, and empirical traces show dropping from `--effort high` to `medium` collapses reasoning depth by **>20×** and causes multi-round rework.
-   - Fanning out **parallel Codex subagents** in isolated Git worktrees + sharded `--mode readonly` reviews is the only lossless way to go fast.
-3. **A Thin Agent-to-Agent Bridge, Not Another Heavy IDE / 做极薄的 Agent 桥接层，不做重型桌面壳**
-   - Bring your own subscriptions, zero token markup, zero Electron/Node/DB daemons. Pure Python 3.9+ standard library that any Antigravity session, Swarm worker, or script can invoke and inspect offline.
+1. **`gpt-6.3-astra` shines at aesthetics & rigorous coding, but drifts on long-horizon tasks / `gpt-6.3-astra` 审美和写代码都很稳，但意图把控与长程任务容易走偏**
+   `gpt-6.3-astra` delivers crisp UI taste, tight production code, and disciplined edge-case handling—but in long multi-round sessions its intent alignment tends to drift after the first couple of turns. It is much better as a **scoped execution subagent** than as the primary conversational driver.
+   `gpt-6.3-astra` 的界面审美、代码严谨度和边界处理都非常扎实，但在长程任务里经常前两轮聊得很好、做着做着就开始走偏——它更适合作为专注执行的**幕后 subagent**，而不是由人直接长期对话的主 Agent。
+2. **Neon + `agy` nails intent understanding & long-horizon orchestration / Neon 懂意图，`agy` 有成熟的长程编排底座**
+   With a 1M-token context window, strong intent alignment, and native orchestration primitives (**peer-to-peer shared-board Swarms**, **code-defined Dynamic Workflows**, and cross-model review gates), `agy` + Neon is built to talk to the user, hold the big picture, and coordinate complex workstreams.
+   Neon 对用户意图的拿捏非常到位，而 `agy` 原生具备 **Swarm**、**Dynamic Workflow** 等专门服务长程任务的编排能力，天然适合由它统一对接人、管规划、盯验收。
+3. **Single-thread `gpt-6.3-astra` is slow (~35 tok/s) — safe concurrency is the only lossless way to speed up / 单路输出偏慢（实测约 ~35 tok/s），只有并发 subagent 才能不降质量地提速**
+   Running Codex serially on large projects feels sluggish, yet downgrading reasoning effort destroys code quality (empirical traces show `--effort medium` drops reasoning depth by >20×). Fanning out **multiple concurrent Codex subagents** under `agy` (with isolated Git worktrees and lock-free `--mode readonly` reviews) is how you unlock speed without trading away quality.
+   `gpt-6.3-astra` 单路输出速度只有约 35 tok/s，串行干大活非常慢；想提速又不能靠降思考深度（实测 `--effort medium` 思考量暴跌 20 倍以上，直接拖垮质量）。让 `agy` 并发拉起多路隔离的 Codex subagent，是不掉质量提速的唯一正解。
+
+**Together:** You talk **only** to `agy` (Neon). `agy2codex` acts as the zero-dependency, agent-to-agent glue layer that turns Codex (`gpt-6.3-astra`) into a controllable, concurrent, context-engineered execution team behind `agy`—no window-switching, no Electron/DB daemon bloat, and no hand-holding Codex directly.
 
 ---
 
