@@ -91,6 +91,8 @@ DEFAULT_REPEATED_FILE_EDITS_THRESHOLD = 3
 DEFAULT_REPEATED_FILE_EDITS_WINDOW = 6
 MAX_RECORDED_CHANGED_FILES = 200
 MAX_REPEATED_FILE_EDITS_ITEMS = 20
+MAX_MANIFEST_DIFF_STAT_BYTES = 16 * 1024
+MANIFEST_DIFF_STAT_TRUNCATED_SUFFIX = "\n... [truncated]"
 
 EXIT_CODE_BY_STATE = {
     "done": 0,
@@ -2110,6 +2112,20 @@ def read_manifest_locked(
         return read_json_file(mpath)
 
 
+def _cap_manifest_diff_stat(
+    diff_stat: str, max_bytes: int = MAX_MANIFEST_DIFF_STAT_BYTES
+) -> str:
+    encoded = diff_stat.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return diff_stat
+    suffix = MANIFEST_DIFF_STAT_TRUNCATED_SUFFIX
+    prefix_bytes = max_bytes - len(suffix.encode("utf-8"))
+    if prefix_bytes < 0:
+        return ""
+    # The encoded input is valid UTF-8, so only a partial final character can be dropped.
+    return encoded[:prefix_bytes].decode("utf-8", errors="ignore") + suffix
+
+
 def _record_round(root: Path, m: Dict[str, Any]) -> None:
     """Called once under the manifest flock on an active -> terminal transition."""
     run, number = m.get("runId"), m.get("round")
@@ -2121,7 +2137,8 @@ def _record_round(root: Path, m: Dict[str, Any]) -> None:
         if committed:
             raise ValueError(f"Round already recorded: {path}")
         return
-    m["roundDiffStat"], _ = collect_git_diff_summary(m.get("workDir") or "", m.get("baseCommit"))
+    full_diff_stat, _ = collect_git_diff_summary(m.get("workDir") or "", m.get("baseCommit"))
+    m["roundDiffStat"] = _cap_manifest_diff_stat(full_diff_stat)
     branch = m.get("branch")
     if branch and _checkout_branch(m.get("workDir") or "") != branch:
         branch = None  # A branch change during execution cannot establish lineage.
@@ -2133,7 +2150,7 @@ def _record_round(root: Path, m: Dict[str, Any]) -> None:
         result_sha256=m.get("committedResultSha256") if committed else None,
         turn_id=_current_run_turn_id(m), usage=m.get("roundTokenUsage") or m.get("tokenUsage"),
         compaction_count=m.get("compactionCount") or 0, base_commit=m.get("baseCommit"),
-        diff_stat_from_base=m["roundDiffStat"], ended_at=m.get("endedAt"),
+        diff_stat_from_base=full_diff_stat, ended_at=m.get("endedAt"),
     )
     atomic_write_json(path, record.to_dict())
     if committed:
@@ -5963,8 +5980,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     or disk.get("checkoutRealpath") != m.get("checkoutRealpath")):
                 race_error = ("resume_blocked", "Job changed or requires handback before resume.", 2)
                 return None
-            disk.update(tokenUsage=None, roundTokenUsage=None, contextWindowFillPct=None,
-                        lastInputFillPct=None, handoffRecommended=False, roundDiffStat=None,
+            disk.update(tokenUsage=None, roundTokenUsage=None, roundDiffStat=None, contextWindowFillPct=None,
+                        lastInputFillPct=None, compactionCount=0, handoffRecommended=False,
                         resultSchemaVersion=2, committedResultSha256=None, steerReceipts=[],
                         checkoutRealpath=checkout, repoCommonDir=common_dir, branch=branch or None,
                         stopEvidence=None, abandoned=False)

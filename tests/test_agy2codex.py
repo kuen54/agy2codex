@@ -787,6 +787,37 @@ class TestCommandBuildersAndLineage(unittest.TestCase):
             self.assertEqual(r3, "cli-r")
 
 
+class TestManifestDiffStat(unittest.TestCase):
+    def test_cap_preserves_whole_utf8_characters_and_is_idempotent(self) -> None:
+        cap = dc._cap_manifest_diff_stat
+        suffix = "\n... [truncated]"
+        prefix = "src/文"
+        for char in ("é", "界", "😀"):
+            original = prefix + char + "x" * 32
+            width = len(char.encode("utf-8"))
+            for available in range(1, width + 1):
+                with self.subTest(char=char, available=available):
+                    limit = len((prefix + suffix).encode("utf-8")) + available
+                    capped = cap(original, limit)
+                    self.assertEqual(capped, prefix + (char if available == width else "") + suffix)
+                    self.assertLessEqual(len(capped.encode("utf-8")), limit)
+                    self.assertNotIn("\ufffd", capped)
+                    self.assertEqual(cap(capped, limit), capped)
+
+    def test_cap_preserves_short_and_exact_size_strings_and_respects_tiny_limits(self) -> None:
+        cap = dc._cap_manifest_diff_stat
+        self.assertEqual(cap("文"), "文")
+        self.assertEqual(cap("文", 3), "文")
+        suffix = "\n... [truncated]"
+        for limit in range(len(suffix.encode("utf-8"))):
+            with self.subTest(limit=limit):
+                capped = cap("😀" * 10, limit)
+                self.assertLessEqual(len(capped.encode("utf-8")), limit)
+                self.assertNotIn("\ufffd", capped)
+                self.assertEqual(cap(capped, limit), capped)
+        self.assertEqual(cap("😀" * 10, len(suffix.encode("utf-8"))), suffix)
+
+
 class TestRepoLockAndJsonlParsing(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -3106,8 +3137,12 @@ class TestAuditR1Hardening(unittest.TestCase):
         for key in ("tokenUsage", "roundTokenUsage", "contextWindowFillPct", "lastInputFillPct"):
             self.assertIsNone(captured_pre_spawn[key])
         self.assertFalse(captured_pre_spawn["handoffRecommended"])
-        self.assertEqual(captured_pre_spawn["compactionCount"], 1)
+        self.assertEqual(captured_pre_spawn["compactionCount"], 0)
         self.assertIsNone(captured_pre_spawn.get("errorSummary"))
+        job_dir = dc.job_dir_for(self.delegations, stale_tool_job)
+        record = dc.read_json_file(job_dir / "round-2-record.json")
+        self.assertEqual(record["state"], "failed")
+        self.assertEqual(record["compactionCount"], 0)
         # Lock must also be released on failure inside cmd_resume
         self.assertFalse(lock_path.exists())
 
@@ -4539,6 +4574,25 @@ class TestAppServerBackendE2E(unittest.TestCase):
                 discovered_invariants=["private"], tried_and_rejected=[]))
             return dict(disk, committedResultRunId="r1", resultPath=str(result), state="done")
         return dc.update_manifest_locked(self.delegations, "gate", finish)
+
+    def test_large_diff_stat_is_capped_only_in_manifest(self):
+        full = " src/文件.py | 12 ++++++------\n" * 3000
+        self.assertGreater(len(full.encode("utf-8")), 64 * 1024)
+        with mock.patch.object(dc, "collect_git_diff_summary", return_value=(full, "")):
+            self._gate_commit()
+            code, waited = self._gate_cli("wait", "gate")
+        self.assertEqual(code, 0)
+        self.assertEqual(waited["gitDiffStat"], full)
+        manifest = dc.read_manifest_locked(self.delegations, "gate")
+        capped = manifest["roundDiffStat"]
+        self.assertLessEqual(len(capped.encode("utf-8")), 16 * 1024)
+        self.assertTrue(capped.endswith("\n... [truncated]"))
+        self.assertEqual(dc._cap_manifest_diff_stat(capped), capped)
+        directory = Path(manifest["jobDir"])
+        record = dc.RoundCommitRecord.from_dict(dc.read_json_file(directory / "round-1-record.json"))
+        self.assertEqual(record.diff_stat_from_base, full)
+        self.assertEqual(manifest["committedRounds"]["1"], dc.round_binding(record))
+        self.assertEqual(dc.verify_current_result(directory, manifest).integrity, "ok")
 
     def test_gate_b1_manifest_write_failure_hides_prepared_result(self):
         write = dc.atomic_write_json
