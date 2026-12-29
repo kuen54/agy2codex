@@ -295,7 +295,7 @@ Every file at `~/.gemini/antigravity-cli/delegations/<jobId>.json` follows **Del
 
 - **Core v1 fields (unchanged)**:
   - `schemaVersion`: Always `1`.
-  - `harness`: Identifies `"agy2codex"` so monitors that support lock-aware takeover can safely construct `agy2codex takeover <jobId> && codex resume --all --include-non-interactive <childThreadId>` (while falling back to plain `codex resume` for unknown/absent harnesses).
+  - `harness`: For `"agy2codex"`, monitors should run `agy2codex takeover <jobId> --exec`. This command fences the manifest, verifies that the delegated run has stopped, converts checkout occupancy into an `exec` takeover holder with an epoch, and launches interactive `codex resume --all --include-non-interactive <childThreadId>`. After the interactive session exits, run `agy2codex handback <jobId>` to return control. For an unknown or absent harness, fall back to plain `codex resume`.
   - `parentConversationId` / `rootConversationId`: Links the delegated Codex thread into the parent Antigravity conversation tree.
   - `state` / `lastTool` / `lastEventAt` / `round`: Powers live status badges, activity subtitles, and urgency bubbling.
   - `workDir` vs `repoRoot`: Distinguishes isolated `--worktree` checkouts from the main repository root.
