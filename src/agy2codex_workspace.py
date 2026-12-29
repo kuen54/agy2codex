@@ -15,6 +15,7 @@ import subprocess
 import threading
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
     Any, Callable, Dict, Iterable, Iterator, List, Literal, Mapping, Optional,
@@ -24,7 +25,7 @@ from typing import (
 from agy2codex_common import (
     TERMINAL_STATES, CheckoutState, DeleteReservation, QuarantineRecord,
     ReaderHolder, StopEvidence, TakeoverHolder, WriterHolder, atomic_write_json,
-    now_iso, parse_checkout_state_record, read_json_typed,
+    now_iso, parse_iso, parse_checkout_state_record, read_json_typed,
 )
 
 PathArg = Union[str, Path]
@@ -102,6 +103,27 @@ def canonicalize_checkout_path(checkout_path: PathArg) -> str:
     if not raw.strip():
         raise ValueError("checkout path must not be blank")
     return os.path.realpath(os.path.expanduser(raw))
+
+
+def resolve_checkout_root(path: PathArg) -> Tuple[Optional[bool], str]:
+    """Return Git/non-Git/unknown and a canonical path. Unknown cannot prove disjointness."""
+    real = canonicalize_checkout_path(path)
+    if not os.path.isdir(real):
+        return None, real
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", real, "rev-parse", "--show-toplevel"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=dict(os.environ, LC_ALL="C"), timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None, real
+    root = proc.stdout.rstrip("\n")
+    if proc.returncode == 0 and os.path.isabs(root):
+        return True, canonicalize_checkout_path(root)
+    if "not a git repository (or any of the parent directories)" in proc.stderr:
+        return False, real
+    return None, real
 
 
 def checkout_lock_paths(delegations_dir: Path, checkout_path: PathArg) -> Tuple[Path, Path]:
@@ -265,6 +287,31 @@ _PID_PREFIX = "utc-v1:"
 _PID_FIELDS = ("child_pid", "supervisor_pid", "owner_pid", "launcher_pid", "pid")
 
 
+def pid_start_time(pid: Optional[int]) -> Optional[str]:
+    """Return timezone-invariant process start fingerprint via `TZ=UTC LC_ALL=C ps -o lstart= -p <pid>`."""
+    if pid is None or not isinstance(pid, int) or pid <= 0:
+        return None
+    ps_env = dict(os.environ)
+    ps_env["TZ"] = "UTC"
+    ps_env["LC_ALL"] = "C"
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=ps_env,
+            timeout=1.5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip()
+    return f"{_PID_PREFIX}{val}" if val else None
+
+
 def _pid_present(pid: int) -> Optional[bool]:
     try:
         os.kill(pid, 0)
@@ -286,18 +333,10 @@ def _pid_liveness(pid: Optional[int], expected: Optional[str]) -> str:
     fingerprint = (expected or "").strip()
     if not present or not fingerprint.startswith(_PID_PREFIX) or fingerprint == _PID_PREFIX:
         return LIVENESS_UNKNOWN
-    try:
-        proc = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)], stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, env=dict(os.environ, TZ="UTC", LC_ALL="C"),
-            timeout=1.5, check=False,
-        )
-        start = proc.stdout.strip() if proc.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        start = ""
+    start = pid_start_time(pid)
     if not start:
         return LIVENESS_DEAD if _pid_present(pid) is False else LIVENESS_UNKNOWN
-    return LIVENESS_ALIVE if fingerprint == _PID_PREFIX + start else LIVENESS_DEAD
+    return LIVENESS_ALIVE if fingerprint == start else LIVENESS_DEAD
 
 
 def default_holder_liveness_checker(holder: Any) -> str:
@@ -360,8 +399,16 @@ def check_manual_takeover(root: Path, checkout: str) -> None:
         m = read_json_typed(path).data
         if not m or not manual_takeover(m):
             continue
-        target = checkout_for_manifest(m)
-        if target and _Checkout.for_path(root, target).realpath == checkout:
+        paths = [m.get(k) for k in ("checkoutRealpath", "checkoutPath", "workDir", "worktreePath")
+                 if m.get(k) is not None] or [m.get("repoRoot")]
+        requested = resolve_checkout_root(checkout)[1]
+        for path in paths:
+            if isinstance(path, str) and os.path.isabs(path) and "\0" not in path:
+                known, target = resolve_checkout_root(path)
+                if (known is not None and _Checkout.for_path(root, target).realpath != requested
+                        and (known or (not m.get("isWorktree") and Path(requested) not in Path(target).parents
+                                       and Path(target) not in Path(requested).parents))):
+                    continue
             raise CheckoutBusyError(checkout, "active_takeover", m.get("jobId"), None)
 
 
@@ -554,11 +601,11 @@ _MANIFEST_PIDS = ("childPid", "supervisorPid", "ownerPid", "launcherPid", "pid")
 
 
 def checkout_for_manifest(m: Mapping[str, Any]) -> Optional[str]:
-    if m.get("checkoutRealpath"):
-        return m["checkoutRealpath"]
-    if m.get("isWorktree"):
-        return m.get("workDir")
-    return m.get("repoRoot") or m.get("workDir")
+    path = m.get("checkoutRealpath")
+    if path:
+        return canonicalize_checkout_path(path)
+    path = m.get("workDir") if m.get("isWorktree") else m.get("repoRoot") or m.get("workDir")
+    return resolve_checkout_root(path)[1] if path else None
 
 
 def manual_takeover(m: Mapping[str, Any]) -> bool:
@@ -571,42 +618,141 @@ def normalize_stop_fields(m: Dict[str, Any]) -> None:
         m.pop("physicalStopProven", None)
 
 
-def process_group_live(m: Mapping[str, Any]) -> bool:
-    # Supervisors and local children launch in private sessions. Older manifests
-    # may only have the former leader's PID after the leader has exited.
-    for key in ("pgid", "childPgid", "childPid", "supervisorPgid", "supervisorPid"):
-        pgid = m.get(key)
-        if type(pgid) is not int or pgid <= 1 or pgid == os.getpgrp():
+def group_identity(pgid: int, expected: Optional[str], started_at: Optional[str] = None) -> str:
+    """Probe a private session. Only ALIVE authorizes signalling, UNKNOWN blocks release."""
+    if type(pgid) is not int or pgid <= 1 or pgid == os.getpgrp():
+        return LIVENESS_DEAD
+    try:
+        os.killpg(pgid, 0)
+        can_signal = True
+    except ProcessLookupError:
+        return LIVENESS_DEAD
+    except PermissionError:
+        # A protected group may have reused the ID. ps can still disprove ownership.
+        can_signal = False
+    except (OSError, OverflowError):
+        return LIVENESS_UNKNOWN
+    try:
+        ps = subprocess.run(
+            ["ps", "-axo", "pid=,pgid=,stat=,lstart="], stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, env=dict(os.environ, TZ="UTC", LC_ALL="C"),
+            timeout=1.5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return LIVENESS_UNKNOWN
+    if ps.returncode:
+        return LIVENESS_UNKNOWN
+    leader = None
+    members = []
+    seen = False
+    for row in ps.stdout.splitlines():
+        fields = row.split(None, 3)
+        if len(fields) != 4 or fields[1] != str(pgid):
             continue
+        seen = True
+        pid, _, status, start = fields
+        if pid == str(pgid):
+            leader = _PID_PREFIX + start.strip()
+        if not status.startswith("Z"):
+            members.append(start.strip())
+    fingerprint = expected.strip() if isinstance(expected, str) else ""
+    if not fingerprint.startswith(_PID_PREFIX) or fingerprint == _PID_PREFIX:
+        fingerprint = None
+    if leader and fingerprint and leader != fingerprint:
+        return LIVENESS_DEAD  # recycled group number
+    if not members:
+        if seen:
+            return LIVENESS_DEAD
+        if not can_signal:
+            return LIVENESS_UNKNOWN
+        # A successful killpg probe with no visible members is inconclusive.
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
-            continue
-        except (OSError, OverflowError):
-            return True
+            return LIVENESS_DEAD
+        except OSError:
+            pass
+        return LIVENESS_UNKNOWN
+    if can_signal and leader and fingerprint:
+        return LIVENESS_ALIVE
+    # A group can outlive its leader. POSIX reserves the leader's PID until
+    # the group disappears. Reject members older than the recorded session.
+    def timestamp(start: str) -> datetime:
+        return datetime.strptime(start, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+
+    try:
+        lower = timestamp(fingerprint[len(_PID_PREFIX):]) if fingerprint else parse_iso(started_at)
+        if lower and any(timestamp(start) < lower.replace(microsecond=0) for start in members):
+            return LIVENESS_DEAD
+    except (TypeError, ValueError):
+        return LIVENESS_UNKNOWN
+    if not can_signal or leader or not lower or _pid_present(pgid) is not False:
+        return LIVENESS_UNKNOWN
+    return LIVENESS_ALIVE
+
+
+def process_group_live(m: Mapping[str, Any], *, child_only: bool = False) -> bool:
+    if m.get("childSpawnPending"):
         return True
-    return False
+    groups = [(m.get("childPgid") or m.get("childPid"), m.get("childPidStartTime"))]
+    if not child_only:
+        groups.append((m.get("supervisorPgid") or m.get("supervisorPid"), m.get("supervisorPidStartTime")))
+    if m.get("pgid") and m["pgid"] not in (
+            m.get("childPgid"), m.get("childPid"), m.get("supervisorPgid"), m.get("supervisorPid")):
+        groups.append((m["pgid"], m.get("pidStartTime")))
+    return any(group_identity(pgid, start, m.get("startedAt")) != LIVENESS_DEAD
+               for pgid, start in groups if pgid)
+
+
+def signal_owned_child(proc: Any, sig: int, expected: Optional[str] = None) -> None:
+    """A live unreaped Popen child cannot be reused, even if ps was unavailable."""
+    pid = proc.pid
+    if proc.poll() is None:
+        if pid > 1 and pid != os.getpgrp() and os.getpgid(pid) == pid:
+            os.killpg(pid, sig)
+        else:
+            proc.send_signal(sig)
+    elif group_identity(pid, expected) == LIVENESS_ALIVE:
+        os.killpg(pid, sig)
 
 
 def _manifest_blocker(
     manifest: Mapping[str, Any], canonical: str, checker: LivenessChecker,
+    directory: Optional[Path] = None,
 ) -> Optional[str]:
-    paths = []
-    # A recorded target is authoritative. The primary repoRoot of a managed
-    # worktree is a source reference, not the checkout occupied by this job.
-    keys = ("checkoutRealpath",) if manifest.get("checkoutRealpath") is not None else _MANIFEST_PATHS
-    for key in keys:
+    paths = {}
+    for key in _MANIFEST_PATHS:
         value = manifest.get(key)
         if value is None:
             continue
-        if not isinstance(value, str) or not os.path.isabs(value):
+        if not isinstance(value, str) or not os.path.isabs(value) or "\0" in value:
             return "invalid_manifest"
-        paths.append(Path(canonicalize_checkout_path(value)))
+        paths[key] = Path(resolve_checkout_root(value)[1])
     if not paths:
         return "invalid_manifest"
     root = Path(canonical)
-    if not any(path == root or root in path.parents for path in paths):
+    target = paths.get("checkoutRealpath")
+    if (manifest.get("managedWorktree") is True and directory is not None
+            and target and target != paths.get("repoRoot") and paths.get("workDir") == target
+            and target.name == manifest.get("jobId") and target.parent == directory.resolve() / "worktrees"
+            and canonicalize_checkout_path(manifest["checkoutRealpath"]) == str(target)):
+        # Verify the primary and linked worktree from Git, not the managed flag alone.
+        try:
+            listing = subprocess.run(
+                ["git", "-C", str(target), "worktree", "list", "--porcelain", "-z"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10, check=False,
+            )
+            registered = [Path(row[9:]).resolve() for row in listing.stdout.split("\0")
+                          if row.startswith("worktree ")]
+            if (not listing.returncode and registered and registered[0] == paths.get("repoRoot")
+                    and target in registered):
+                del paths["repoRoot"]
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            pass
+    if not any(path == root or root in path.parents for path in paths.values()):
         return None
+    if len(set(paths.values())) > 1:
+        return "invalid_manifest"
     manifest = dict(manifest)
     normalize_stop_fields(manifest)
     for key in ("jobId", "state"):
@@ -670,7 +816,7 @@ def repair_corrupt_checkout_lock(
 ) -> Dict[str, Any]:
     """Scan manifest mappings under checkout locks. Only schema/JSON errors are repairable."""
     directory = Path(delegations_dir)
-    checkout = _Checkout.for_path(directory, checkout_path)
+    checkout = _Checkout.for_path(directory, resolve_checkout_root(checkout_path)[1])
     blockers: List[Dict[str, Any]] = []
     report = {
         "checkoutRealpath": checkout.realpath, "ok": False, "repaired": False,
@@ -701,7 +847,7 @@ def repair_corrupt_checkout_lock(
                 if not isinstance(manifest, Mapping):
                     blockers.append({"reason": "invalid_manifest"})
                     continue
-                reason = _manifest_blocker(manifest, checkout.realpath, liveness_checker)
+                reason = _manifest_blocker(manifest, checkout.realpath, liveness_checker, directory)
                 if reason:
                     blockers.append({"jobId": manifest.get("jobId"), "reason": reason})
         except (OSError, ValueError, TypeError) as exc:

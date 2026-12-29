@@ -124,16 +124,15 @@ def _load_job(delegations_dir: Path, job_id: str) -> _Job:
     m = read.data
     backend = m.get("backend", "exec")
     current = m.get("round", 1)
-    path = m.get("jobDir", str(root / "jobs" / job_id))
-    if (m.get("jobId") != job_id or not _positive(current)
-            or backend not in ("exec", "app-server") or not _string(path).strip()
-            or "\0" in path):
+    path = root / "jobs" / job_id
+    if (not common.job_identity_matches(path, m) or not _positive(current)
+            or backend not in ("exec", "app-server")):
         raise ManifestReadError(f"{job_id}: corrupt manifest fields")
     try:
         _compact(m).encode("utf-8")
     except (ValueError, RecursionError) as exc:
         raise ManifestReadError(f"{job_id}: corrupt manifest encoding") from exc
-    return _Job(job_id, Path(path), m, backend, current)
+    return _Job(job_id, path, m, backend, current)
 
 
 @dataclass(frozen=True)
@@ -644,21 +643,32 @@ def collect_opt_in_pitfalls(
         m = job.manifest
         if not explicit and session != _first_text(m, "rootConversationId", "parentConversationId", "sessionScope"):
             continue
-        if target_repo_identity is not None and (
-                not repo or repo != _identity(_first_text(m, "repoCommonDir", "repoRoot"))):
-            if explicit:
-                return PitfallsCollection(suppressed_reason="unrelated_repo")
-            continue
-        if target_branch_or_worktree is not None and not _matches_checkout(m, target_branch_or_worktree):
-            if explicit:
-                return PitfallsCollection(suppressed_reason="unrelated_branch_or_worktree")
-            continue
-        matched = True
         for number in job.rounds(from_round):
             current = _read_round(job, number)
-            if current.record:
-                verified.append(current)
+            record = current.record
+            if not record:
+                continue
+            if record.job_id is None:
+                # A mutable legacy branch cannot attest multiple rounds.
+                if target_branch_or_worktree is not None and job.current > 1:
+                    continue
+                scope = m
+            else:
+                scope = dict(repoCommonDir=record.repo_common_dir,
+                             workDir=record.checkout_realpath, branch=record.branch)
+            if target_repo_identity is not None and (
+                    not repo or repo != _identity(_first_text(scope, "repoCommonDir", "repoRoot"))):
+                continue
+            if target_branch_or_worktree is not None and not _matches_checkout(scope, target_branch_or_worktree):
+                continue
+            matched = True
+            verified.append(current)
     if not matched:
+        if explicit and target_repo_identity is not None and (
+                not repo or repo != _identity(_first_text(jobs[0].manifest, "repoCommonDir", "repoRoot"))):
+            return PitfallsCollection(suppressed_reason="unrelated_repo")
+        if explicit and target_branch_or_worktree is not None:
+            return PitfallsCollection(suppressed_reason="unrelated_branch_or_worktree")
         return PitfallsCollection(suppressed_reason="no_matching_lineage")
     verified.sort(key=lambda r: (_ended(r), r.job_id, r.number))
     candidates = []

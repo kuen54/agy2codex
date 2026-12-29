@@ -65,7 +65,7 @@ from agy2codex_common import (
     build_wire_output_schema, compute_bytes_sha256, now_iso, now_utc, parse_iso,
     parse_checkout_state_record, read_json_typed, round_record_path,
     validate_result_payload, verify_committed_result_bytes, legacy_results, round_binding,
-    verify_current_result, verify_legacy_result,
+    verify_current_result, verify_legacy_result, job_identity_matches,
     has_pending_stop as _has_pending_stop, manifest_protected as _protected,
 )
 from agy2codex_receipts import ReceiptError, ReceiptStore, compute_request_payload_hash
@@ -186,29 +186,7 @@ def is_pid_alive(pid: Optional[int]) -> bool:
 PID_START_TIME_PREFIX = "utc-v1:"
 
 
-def _get_pid_start_time(pid: Optional[int]) -> Optional[str]:
-    """Return timezone-invariant process start fingerprint via `TZ=UTC LC_ALL=C ps -o lstart= -p <pid>`."""
-    if pid is None or not isinstance(pid, int) or pid <= 0:
-        return None
-    ps_env = dict(os.environ)
-    ps_env["TZ"] = "UTC"
-    ps_env["LC_ALL"] = "C"
-    try:
-        proc = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=ps_env,
-            timeout=1.5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    val = proc.stdout.strip()
-    return f"{PID_START_TIME_PREFIX}{val}" if val else None
+_get_pid_start_time = workspace.pid_start_time
 
 
 PID_IDENTITY_SAME = "same"
@@ -274,61 +252,48 @@ def terminate_pid_gracefully(
     force_wait: float = 0.5,
     expected_start_time: Optional[str] = None,
     delivered_signals: Optional[Set[int]] = None,
+    started_at: Optional[str] = None,
+    private_group: bool = True,
 ) -> bool:
-    """Escalate signals gracefully: first_sig -> fallback_sig -> force_sig.
-
-    Uses 3-state `_inspect_process_identity` before every signal:
-      - 'gone_or_reused' -> return True without signaling
-      - 'unknown'        -> NEVER signal an unverified PID; return False
-      - 'same'           -> signal and wait until 'gone_or_reused'
-    Returns True ONLY when the target process is confirmed gone or PID reused.
-    """
+    """Escalate only against a verified PID or its private process group."""
     if pid is None or pid == os.getpid():
         return pid is None
-    identity = _inspect_process_identity(pid, expected_start_time)
-    if identity == PID_IDENTITY_GONE_OR_REUSED:
-        return True
-    if identity == PID_IDENTITY_UNKNOWN:
-        return False
 
-    stages: List[Tuple[Optional[int], float]] = [
-        (first_sig, wait_seconds),
-        (fallback_sig, fallback_wait),
-        (force_sig, force_wait),
-    ]
-    for sig, wait_s in stages:
-        if sig is None:
-            continue
+    def target() -> Optional[int]:
+        # Negative targets are private groups, zero means gone, None unknown.
+        if private_group:
+            group = workspace.group_identity(pid, expected_start_time, started_at)
+            if group == "alive":
+                return -pid
+            if group == "unknown":
+                return None
         identity = _inspect_process_identity(pid, expected_start_time)
         if identity == PID_IDENTITY_GONE_OR_REUSED:
-            return True
-        if identity == PID_IDENTITY_UNKNOWN:
-            return False
+            return 0
+        return pid if identity == PID_IDENTITY_SAME else None
+
+    for sig, wait_s in ((first_sig, wait_seconds), (fallback_sig, fallback_wait), (force_sig, force_wait)):
+        if sig is None:
+            continue
+        current = target()
+        if not current:
+            return current == 0
         try:
-            os.kill(pid, sig)
+            if current < 0:
+                os.killpg(-current, sig)
+            else:
+                os.kill(current, sig)
             if delivered_signals is not None:
                 delivered_signals.add(sig)
-        except ProcessLookupError:
-            return True
         except OSError:
-            return (
-                _inspect_process_identity(pid, expected_start_time)
-                == PID_IDENTITY_GONE_OR_REUSED
-            )
+            return target() == 0
 
         deadline = time.monotonic() + max(0.0, wait_s)
         while time.monotonic() < deadline:
-            cur_id = _inspect_process_identity(pid, expected_start_time)
-            if cur_id == PID_IDENTITY_GONE_OR_REUSED:
+            if target() == 0:
                 return True
-            if cur_id == PID_IDENTITY_UNKNOWN:
-                break
             time.sleep(0.05)
-
-    return (
-        _inspect_process_identity(pid, expected_start_time)
-        == PID_IDENTITY_GONE_OR_REUSED
-    )
+    return target() == 0
 
 
 def _reap_unregistered_child_proc(
@@ -344,13 +309,6 @@ def _reap_unregistered_child_proc(
         return True
     poll_fn = getattr(proc, "poll", None)
     wait_fn = getattr(proc, "wait", None)
-    if callable(poll_fn):
-        try:
-            if poll_fn() is not None:
-                return True
-        except Exception:
-            pass
-
     c_pid = getattr(proc, "pid", None)
     stopped = False
     if isinstance(c_pid, int) and c_pid > 0:
@@ -374,30 +332,15 @@ def _reap_unregistered_child_proc(
 
     if callable(poll_fn):
         try:
-            if poll_fn() is None:
-                term_fn = getattr(proc, "terminate", None)
-                if callable(term_fn):
-                    try:
-                        term_fn()
-                    except Exception:
-                        pass
-                if callable(wait_fn):
-                    try:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                if poll_fn() is not None:
+                    break
+                try:
+                    workspace.signal_owned_child(proc, sig, expected_start_time)
+                    if callable(wait_fn):
                         wait_fn(timeout=1.0)
-                    except Exception:
-                        pass
-            if poll_fn() is None:
-                kill_fn = getattr(proc, "kill", None)
-                if callable(kill_fn):
-                    try:
-                        kill_fn()
-                    except Exception:
-                        pass
-                if callable(wait_fn):
-                    try:
-                        wait_fn(timeout=1.0)
-                    except Exception:
-                        pass
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             dead = poll_fn() is not None
         except Exception:
             dead = False
@@ -411,7 +354,7 @@ def _reap_unregistered_child_proc(
                 stream_obj.close()
             except Exception:
                 pass
-    return dead
+    return dead and workspace.group_identity(c_pid, expected_start_time) == "dead"
 
 
 @contextmanager
@@ -1273,12 +1216,17 @@ def run_git(repo_dir: str, args: Sequence[str], timeout: float = 10.0) -> Tuple[
 
 
 def detect_git_info(work_dir: str) -> Tuple[bool, str, Optional[str]]:
-    rc_root, root_out = run_git(work_dir, ["rev-parse", "--show-toplevel"])
-    if rc_root != 0 or not root_out:
-        return False, os.path.realpath(work_dir), None
+    is_git, root_out = workspace.resolve_checkout_root(work_dir)
+    if not is_git:
+        return False, root_out, None
     rc_head, head_out = run_git(work_dir, ["rev-parse", "HEAD"])
     base_commit = head_out if rc_head == 0 and head_out else None
-    return True, os.path.realpath(root_out), base_commit
+    return True, root_out, base_commit
+
+
+def _checkout_branch(work_dir: str) -> Optional[str]:
+    rc, branch = run_git(work_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    return branch if rc == 0 and branch else None
 
 
 def detect_git_common_dir(work_dir: str, repo_root: Optional[str] = None) -> str:
@@ -1619,26 +1567,32 @@ def _holder_checker(root: Path) -> Callable[[Any], str]:
                                   holder.supervisor_pid, holder.child_pid)) else "unknown"
         if isinstance(holder, ReaderHolder):
             data = read_json_typed(manifest_path_for(root, holder.job_id))
-            if data.status not in ("valid", "missing"):
-                return "unknown"
+            if data.status == "missing":
+                return workspace.default_holder_liveness_checker(holder)
             m = data.data
             if (not m or m.get("jobId") != holder.job_id or not m.get("runId")
                     or m["runId"] != holder.run_id):
                 return "unknown"
             if not any(type(m.get(k)) is int and m[k] > 0 for k in ("childPid", "supervisorPid")):
-                return "unknown"
-            if _protected(m) or _is_manifest_process_alive(m):
-                return "alive"
-            return "dead" if m.get("state") in TERMINAL_STATES else "unknown"
+                if (m.get("state") not in TERMINAL_STATES or not m.get("launcherPid")
+                        or not m.get("launcherPidStartTime")):
+                    return "unknown"
+                if _is_pid_alive_or_unknown(m["launcherPid"], m["launcherPidStartTime"]):
+                    return "alive"
+                if workspace.default_holder_liveness_checker(holder) != "dead":
+                    return "unknown"
+            return "alive" if _protected(m) or _is_manifest_process_alive(m) else "dead"
         return workspace.default_holder_liveness_checker(holder)
     return check
 
 
-def _register_reader(root: Path, checkout: str, job: str, run: str) -> None:
-    pid = os.getpid()
-    workspace.register_checkout_reader(
-        root, checkout, ReaderHolder(job, run, pid, _get_pid_start_time(pid), now_iso())
-    )
+def _register_reader(root: Path, checkout: str, job: str, run: str,
+                     pid: Optional[int] = None) -> None:
+    pid = pid or os.getpid()
+    start = _get_pid_start_time(pid)
+    if not start:
+        raise workspace.CheckoutStateError("Cannot verify reader process identity")
+    workspace.register_checkout_reader(root, checkout, ReaderHolder(job, run, pid, start, now_iso()))
 
 
 def _release_occupancy(root: Path, checkout: Optional[str], job: str, mode: str,
@@ -1667,7 +1621,7 @@ def _terminal_stop_evidence(m: Dict[str, Any], *, resuming: bool = False) -> Sto
     unix = _is_unix_app_server(m.get("backend"), m.get("appServerUrl"))
     # A supervisor may still be exiting after publishing a verified local result.
     if resuming and not pending:
-        local = not (workspace.process_group_live(m)
+        local = not (workspace.process_group_live(m, child_only=True)
                      or _is_pid_alive_or_unknown(m.get("childPid"), m.get("childPidStartTime")))
     else:
         local = not _is_manifest_process_alive(m)
@@ -1816,7 +1770,7 @@ def _is_unix_turn_still_active_or_unknown(
 def _is_lock_holder_alive(
     delegations_dir: Path, lock_data: Dict[str, Any]
 ) -> bool:
-    if workspace.process_group_live(lock_data):
+    if workspace.process_group_live(lock_data, child_only=True):
         return True
     blocking_job_id = lock_data.get("jobId")
     lock_round = lock_data.get("round")
@@ -1847,7 +1801,10 @@ def _is_lock_holder_alive(
             if lock_run_id is not None and m.get("runId") is not None and m.get("runId") != lock_run_id:
                 same_run = False
             if same_run:
-                if m.get("takeoverPending") or m.get("quarantined") or workspace.manual_takeover(m) or workspace.process_group_live(m):
+                stop_pending = _has_pending_stop(m) or lock_stop_pending
+                exiting = m.get("state") in TERMINAL_STATES and not stop_pending
+                if (m.get("takeoverPending") or m.get("quarantined") or workspace.manual_takeover(m)
+                        or workspace.process_group_live(m, child_only=exiting)):
                     return True
                 manifest_same_run = m
                 if m.get("state") in TERMINAL_STATES:
@@ -1859,9 +1816,8 @@ def _is_lock_holder_alive(
                         m.get("childPid"), m.get("childPidStartTime")
                     ):
                         return True
-                    stop_pending = _has_pending_stop(m) or lock_stop_pending
                     if stop_pending and (
-                        _is_pid_alive_or_unknown(
+                        workspace.process_group_live(lock_data) or _is_pid_alive_or_unknown(
                             lock_data.get("supervisorPid"), lock_data.get("supervisorPidStartTime")
                         )
                         or _is_pid_alive_or_unknown(
@@ -1910,6 +1866,8 @@ def _is_lock_holder_alive(
                 if _is_manifest_process_alive(m):
                     return True
 
+    if workspace.process_group_live(lock_data):
+        return True
     for pid_key, start_key in (
         ("pid", "pidStartTime"),
         ("supervisorPid", "supervisorPidStartTime"),
@@ -2152,8 +2110,13 @@ def _record_round(root: Path, m: Dict[str, Any]) -> None:
             raise ValueError(f"Round already recorded: {path}")
         return
     m["roundDiffStat"], _ = collect_git_diff_summary(m.get("workDir") or "", m.get("baseCommit"))
+    branch = m.get("branch")
+    if branch and _checkout_branch(m.get("workDir") or "") != branch:
+        branch = None  # A branch change during execution cannot establish lineage.
     record = RoundCommitRecord(
-        number, run, m["state"], committed, schema_version=2,
+        number, run, m["state"], committed, schema_version=2, job_id=m["jobId"],
+        repo_common_dir=m.get("repoCommonDir") or m.get("repoRoot"),
+        checkout_realpath=_checkout(m), branch=branch,
         result_path=f"round-{number}-result.json" if committed else None,
         result_sha256=m.get("committedResultSha256") if committed else None,
         turn_id=_current_run_turn_id(m), usage=m.get("roundTokenUsage") or m.get("tokenUsage"),
@@ -2214,7 +2177,8 @@ def reconcile_manifest_liveness(
     current = read_json_file(mpath)
     if current is None:
         return None
-    if current.get("state") not in ACTIVE_STATES:
+    if (current.get("state") not in ACTIVE_STATES
+            or not job_identity_matches(job_dir_for(delegations_dir, job_id), current)):
         return current
 
     sup_pid = current.get("supervisorPid")
@@ -2506,7 +2470,7 @@ def _set_session_workdir(root: Path, job: str, manifest: Dict[str, Any], discove
                     raise workspace.CheckoutStateError("Discovered checkout changed owner")
                 return None
             if disk.get("mode") == "readonly":
-                _register_reader(root, checkout, job, disk.get("runId"))
+                _register_reader(root, checkout, job, disk.get("runId"), disk.get("supervisorPid"))
             else:
                 acquire_repo_lock(root, checkout, job, owner_pid=disk.get("supervisorPid"),
                                   round_num=disk.get("round"), run_id=disk.get("runId"),
@@ -2771,9 +2735,64 @@ def _spawn_guard(root: Path, checkout: Optional[str], job: str) -> Iterator[None
             yield
 
 
+def _spawn_child(mpath: Path, disk: Dict[str, Any], spawn: Callable[[], Any]) -> Any:
+    """Inside _spawn_guard, keep intent on disk until the PID and PGID publish together."""
+    if disk.get("childSpawnPending"):
+        raise workspace.CheckoutStateError("Previous child spawn is still unconfirmed")
+    if disk.get("mode") == "readonly" and disk.get("checkoutRealpath"):
+        # Transfer the launcher registration before a local child can execute.
+        root, checkout, job = mpath.parent, disk["checkoutRealpath"], disk["jobId"]
+        state = workspace.inspect_checkout_state(root, checkout)
+        reader = state.readers.get(job) if state else None
+        if not reader or reader.run_id != disk.get("runId"):
+            raise workspace.CheckoutStateError("Child spawn lost reader")
+        _register_reader(root, checkout, job, reader.run_id)
+    atomic_write_json(mpath, dict(disk, childSpawnPending=True))
+    try:
+        return spawn()
+    except OSError:
+        atomic_write_json(mpath, disk)
+        raise
+
+
+def _forget_reaped_child(mpath: Path, disk: Dict[str, Any]) -> None:
+    disk.update(childPid=None, childPidStartTime=None)
+    disk.pop("childPgid", None)
+    try:
+        atomic_write_json(mpath, disk)
+    except OSError:
+        pass  # The persisted PID or pending intent remains authoritative.
+
+
 def _recommend_handoff(m: Dict[str, Any]) -> None:
     m["handoffRecommended"] = ((m.get("contextWindowFillPct") or 0) >= 75.0
                                or (m.get("compactionCount") or 0) >= 1)
+
+
+def _bind_round_checkout(spec: Dict[str, Any], m: Dict[str, Any], number: int) -> None:
+    """Bind command metadata to the active manifest before touching a checkout."""
+    mode = m.get("mode") or spec.get("mode") or "yolo"
+    if mode not in SUPPORTED_MODES or spec.get("mode", mode) != mode:
+        raise ValueError("Round permission mode mismatch")
+    spec["mode"] = mode
+    if (m.get("repoRoot") and spec.get("repoRoot")
+            and os.path.realpath(m["repoRoot"]) != os.path.realpath(spec["repoRoot"])):
+        raise ValueError("Round source repository mismatch")
+    work = m.get("workDir") or spec.get("workDir") or spec["cwd"]
+    if any(os.path.realpath(spec[key]) != os.path.realpath(work)
+           for key in ("cwd", "workDir") if spec.get(key)):
+        raise ValueError("Round working directory mismatch")
+    if (number == 1 and m.get("backend", "exec") == "exec" and m.get("isWorktree")
+            and not m.get("managedWorktree") and not m.get("checkoutRealpath")):
+        if not spec.get("isWorktree") or spec.get("checkoutRealpath"):
+            raise ValueError("Unverified exec worktree")
+        return
+    known, actual = workspace.resolve_checkout_root(work)
+    checkout = _checkout(m)
+    if (known is None or checkout != actual or (spec.get("checkoutRealpath")
+            and os.path.realpath(spec["checkoutRealpath"]) != actual)):
+        raise ValueError("Round checkout mismatch")
+    spec["checkoutRealpath"] = actual
 
 
 def _with_checkout_finalization(runner: Callable) -> Callable:
@@ -2782,6 +2801,19 @@ def _with_checkout_finalization(runner: Callable) -> Callable:
         run = expected_run_id or cmd_spec.get("runId")
         spec = dict(cmd_spec)
         try:
+            m = read_json_file(manifest_path_for(delegations_dir, job_id))
+            if m and _manifest_matches_fence(m, job_id, round_num, run) and m.get("state") in ACTIVE_STATES:
+                try:
+                    _bind_round_checkout(spec, m, round_num)
+                except ValueError as exc:
+                    message = ("invalid_managed_worktree: " if m.get("managedWorktree") else "") + str(exc)
+                    def fail(disk: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                        if (_manifest_matches_fence(disk, job_id, round_num, run)
+                                and disk.get("state") in ACTIVE_STATES):
+                            return dict(disk, state="failed", errorSummary=message, endedAt=now_iso())
+                        return None
+                    update_manifest_locked(delegations_dir, job_id, fail)
+                    return 1
             return runner(delegations_dir, job_id, round_num, spec, run)
         finally:
             if not spec.get("checkoutOwnershipLost") and not spec.get("childStillRunning"):
@@ -2852,7 +2884,7 @@ def _run_app_server_supervisor(
         return 0
     if not cmd_spec.get("mode") and initial_manifest.get("mode"):
         mode = str(initial_manifest.get("mode"))
-    uses_repo_lock = mode != "readonly" and (not cmd_spec.get("isWorktree") or bool(cmd_spec.get("checkoutRealpath")))
+    uses_repo_lock = mode != "readonly"
     if initial_manifest.get("managedWorktree"):
         managed_worktree = True
     if initial_manifest.get("state") not in ACTIVE_STATES:
@@ -2943,6 +2975,12 @@ def _run_app_server_supervisor(
         return 0
 
     if uses_repo_lock:
+        # Legacy unmanaged app-server worktrees were launched without a holder.
+        # Acquire one before using the same mandatory update path as new jobs.
+        if (initial_manifest.get("isWorktree") and not managed_worktree
+                and "checkoutRealpath" not in initial_manifest):
+            acquire_repo_lock(delegations_dir, repo_root, job_id, round_num=round_num,
+                              run_id=run_id, backend="app-server", app_server_url=listen_url)
         lock_ok = update_repo_lock_pids(
             delegations_dir,
             repo_root,
@@ -3030,10 +3068,9 @@ def _run_app_server_supervisor(
                 spawn_lock_lost = True
                 raise RuntimeError("Repo lock ownership lost before spawning app-server")
 
-            proc = spawn_fn()
+            proc = _spawn_child(mpath, disk, spawn_fn)
             c_pid: Optional[int] = None
             c_start: Optional[str] = None
-            manifest_child_written = False
             try:
                 c_pid = getattr(proc, "pid", None)
                 c_start = (
@@ -3051,7 +3088,6 @@ def _run_app_server_supervisor(
                     disk["childPidStartTime"] = c_start
                     disk["lastEventAt"] = now_iso()
                     atomic_write_json(mpath, disk)
-                    manifest_child_written = True
                     if uses_repo_lock:
                         lock_ok = update_repo_lock_pids(
                             delegations_dir,
@@ -3077,14 +3113,7 @@ def _run_app_server_supervisor(
                 if reaped:
                     observed_child_pid = None
                     observed_child_start_time = None
-                    proc = None
-                    if manifest_child_written:
-                        disk["childPid"] = None
-                        disk["childPidStartTime"] = None
-                        try:
-                            atomic_write_json(mpath, disk)
-                        except OSError:
-                            pass
+                    _forget_reaped_child(mpath, disk)
                 raise
             return proc
 
@@ -3119,7 +3148,8 @@ def _run_app_server_supervisor(
     ) -> None:
         nonlocal observed_child_pid, observed_child_start_time, observed_thread_id, externally_stopped_seen
         ts = now_iso()
-        c_start = _get_pid_start_time(child_pid) if child_pid is not None else None
+        c_start = (observed_child_start_time if observed_child_pid == child_pid
+                   else _get_pid_start_time(child_pid))
         if tid:
             observed_thread_id = tid
         if child_pid is not None:
@@ -3202,6 +3232,7 @@ def _run_app_server_supervisor(
                 raise app_server_backend.AppServerTurnStartAbortedError(
                     "Manifest fence or active state lost before sending turn/start"
                 )
+            _bind_round_checkout(cmd_spec, disk, round_num)
             if uses_repo_lock and not _verify_repo_lock_owned(
                 delegations_dir,
                 repo_root,
@@ -3319,6 +3350,8 @@ def _run_app_server_supervisor(
                     or disk.get("state") not in ACTIVE_STATES or externally_stopped_seen
                     or not observed_sock_path or disk.get("controlSocketPath") != observed_sock_path):
                 return None
+            if _checkout(disk) != repo_root or disk.get("mode", mode) != mode:
+                raise RuntimeError("Turn registration checkout or mode changed")
             disk.update(activeTurnId=turn_id, lastTurnId=turn_id, lastTurnRunId=run_id,
                         state="running", lastEventAt=ts)
             if is_unix_transport:
@@ -3335,7 +3368,7 @@ def _run_app_server_supervisor(
             elif mode == "readonly":
                 state = workspace.inspect_checkout_state(delegations_dir, repo_root)
                 reader = state.readers.get(job_id) if state else None
-                if not reader or reader.run_id != run_id:
+                if not reader or reader.run_id != run_id or not sup_start_time:
                     raise RuntimeError("Turn registration lost reader")
                 workspace.register_checkout_reader(
                     delegations_dir, repo_root,
@@ -3782,7 +3815,11 @@ def _finish_supervisor_checkout(root: Path, job: str, number: int, run: Optional
                                 spec: Dict[str, Any]) -> None:
     """Fence release against takeover, cancellation, late cwd discovery and a newer run."""
     path = manifest_path_for(root, job)
-    checkout = _checkout(read_json_file(path) or spec)
+    snapshot = read_json_file(path) or spec
+    if (snapshot.get("backend", "exec") == "exec" and snapshot.get("isWorktree")
+            and not snapshot.get("managedWorktree") and not snapshot.get("checkoutRealpath")):
+        return  # No occupancy was registered before exec worktree discovery.
+    checkout = _checkout(snapshot)
     if not checkout:
         return
     with workspace.checkout_flock(root, checkout):
@@ -3800,7 +3837,7 @@ def _finish_supervisor_checkout(root: Path, job: str, number: int, run: Optional
         m = m or spec
         unix = _is_unix_app_server(m.get("backend"), m.get("appServerUrl"))
         evidence = _stop_evidence(
-            not workspace.process_group_live(m) and not _is_pid_alive_or_unknown(m.get("childPid"), m.get("childPidStartTime")),
+            not workspace.process_group_live(m, child_only=True) and not _is_pid_alive_or_unknown(m.get("childPid"), m.get("childPidStartTime")),
             unix, m.get("remoteTurnConfirmedTerminal") is not False and not m.get("remoteTurnSubmitUncertain"),
             _has_pending_stop(m),
         )
@@ -3846,7 +3883,7 @@ def _run_exec_supervisor(delegations_dir: Path, job_id: str, round_num: int,
         sigterm_received.set()
         if child_proc is not None and child_proc.poll() is None:
             try:
-                child_proc.send_signal(signal.SIGTERM)
+                workspace.signal_owned_child(child_proc, signal.SIGTERM)
             except OSError:
                 pass
 
@@ -3862,7 +3899,8 @@ def _run_exec_supervisor(delegations_dir: Path, job_id: str, round_num: int,
         return 0
     if not cmd_spec.get("mode") and initial_manifest.get("mode"):
         mode = str(initial_manifest.get("mode"))
-    uses_repo_lock = mode != "readonly" and (not is_worktree or bool(cmd_spec.get("checkoutRealpath")))
+    # Only initial exec --worktree discovery has no checkout until rollout.
+    uses_repo_lock = mode != "readonly" and bool(cmd_spec.get("checkoutRealpath"))
     if initial_manifest.get("managedWorktree"):
         managed_worktree = True
     if initial_manifest.get("state") not in ACTIVE_STATES:
@@ -4024,7 +4062,7 @@ def _run_exec_supervisor(delegations_dir: Path, job_id: str, round_num: int,
             abort_rc = 1
         else:
             try:
-                child_proc = subprocess.Popen(
+                child_proc = _spawn_child(mpath, pre_spawn_disk, lambda: subprocess.Popen(
                     argv,
                     cwd=cwd,
                     env=build_child_codex_env(),
@@ -4036,7 +4074,7 @@ def _run_exec_supervisor(delegations_dir: Path, job_id: str, round_num: int,
                     encoding="utf-8",
                     errors="replace",
                     bufsize=1,
-                )
+                ))
             except OSError as exc:
                 fail_ts = now_iso()
                 pre_spawn_disk["state"] = "failed"
@@ -4048,8 +4086,11 @@ def _run_exec_supervisor(delegations_dir: Path, job_id: str, round_num: int,
                 _record_round(delegations_dir, pre_spawn_disk)
                 atomic_write_json(mpath, pre_spawn_disk)
                 abort_rc = 1
+            except BaseException:
+                prompt_fh.close()
+                stderr_fh.close()
+                raise
             else:
-                manifest_child_written = False
                 try:
                     timings["spawnedAt"] = now_iso()
                     c_pid = child_proc.pid
@@ -4064,7 +4105,6 @@ def _run_exec_supervisor(delegations_dir: Path, job_id: str, round_num: int,
                     pre_spawn_disk["phase"] = None
                     pre_spawn_disk["lastEventAt"] = timings["spawnedAt"]
                     atomic_write_json(mpath, pre_spawn_disk)
-                    manifest_child_written = True
                     if uses_repo_lock:
                         lock_ok = update_repo_lock_pids(
                             delegations_dir,
@@ -4091,8 +4131,8 @@ def _run_exec_supervisor(delegations_dir: Path, job_id: str, round_num: int,
                                 child_proc = None
                                 c_pid = None
                                 c_start_time = None
-                                pre_spawn_disk["childPid"] = None
-                                pre_spawn_disk["childPidStartTime"] = None
+                                pre_spawn_disk.update(childPid=None, childPidStartTime=None)
+                                pre_spawn_disk.pop("childPgid", None)
                             fail_ts = now_iso()
                             pre_spawn_disk["state"] = "failed"
                             pre_spawn_disk["phase"] = None
@@ -4108,7 +4148,6 @@ def _run_exec_supervisor(delegations_dir: Path, job_id: str, round_num: int,
                             except OSError:
                                 pass
                             abort_rc = 1
-                            release_lock_on_abort = False
                 except Exception:
                     reaped = _reap_unregistered_child_proc(
                         child_proc, expected_start_time=c_start_time
@@ -4122,13 +4161,7 @@ def _run_exec_supervisor(delegations_dir: Path, job_id: str, round_num: int,
                         child_proc = None
                         c_pid = None
                         c_start_time = None
-                        if manifest_child_written:
-                            pre_spawn_disk["childPid"] = None
-                            pre_spawn_disk["childPidStartTime"] = None
-                            try:
-                                atomic_write_json(mpath, pre_spawn_disk)
-                            except OSError:
-                                pass
+                        _forget_reaped_child(mpath, pre_spawn_disk)
                     try:
                         prompt_fh.close()
                     except OSError:
@@ -4210,13 +4243,13 @@ def _run_exec_supervisor(delegations_dir: Path, job_id: str, round_num: int,
                     )
                     if not stopped_wd and child_proc.poll() is None:
                         try:
-                            child_proc.terminate()
+                            workspace.signal_owned_child(child_proc, signal.SIGTERM, c_start_time)
                             child_proc.wait(timeout=1.0)
                         except Exception:
                             pass
                         if child_proc.poll() is None:
                             try:
-                                child_proc.kill()
+                                workspace.signal_owned_child(child_proc, signal.SIGKILL, c_start_time)
                                 child_proc.wait(timeout=1.0)
                             except Exception:
                                 pass
@@ -4575,39 +4608,13 @@ def _run_exec_supervisor(delegations_dir: Path, job_id: str, round_num: int,
 
 
 def spawn_detached_supervisor(
-    delegations_dir: Path,
-    job_id: str,
-    round_num: int,
-    cmd_json_path: Path,
+    root: Path, job: str, number: int, launch: Tuple[List[str], Any],
 ) -> int:
-    job_dir = job_dir_for(delegations_dir, job_id)
-    sup_log = job_dir / "supervisor.log"
-    cmd_spec = read_json_file(cmd_json_path) or {}
-    run_id = cmd_spec.get("runId")
-    sup_argv = [
-        sys.executable,
-        str(Path(__file__).resolve()),
-        "_supervise",
-        "--delegations-dir",
-        str(delegations_dir),
-        "--job-id",
-        job_id,
-        "--round",
-        str(round_num),
-        "--cmd-json",
-        str(cmd_json_path),
-    ]
-    if isinstance(run_id, str) and run_id:
-        sup_argv.extend(["--run-id", run_id])
-    with sup_log.open("ab") as log_fh:
-        proc = subprocess.Popen(
-            sup_argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=log_fh,
-            start_new_session=True,
-            close_fds=True,
-        )
+    argv, log = launch
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=log, start_new_session=True, close_fds=True,
+    )
     return proc.pid
 
 
@@ -4635,14 +4642,23 @@ def _dispatched(job: str, number: int, run: str, turn: Optional[str] = None) -> 
 
 
 def _dispatch_supervisor(root: Path, job: str, number: int, run: str, cmd: Path) -> int:
-    """Link the receipt before crossing the process boundary, outside all job locks."""
-    _dispatched(job, number, run)
+    """Prepare all I/O before the receipt crosses the Popen boundary."""
+    directory = job_dir_for(root, job)
+    directory.mkdir(parents=True, exist_ok=True)
+    argv = [
+        sys.executable, str(Path(__file__).resolve()), "_supervise",
+        "--delegations-dir", str(root), "--job-id", job, "--round", str(number),
+        "--cmd-json", str(cmd), "--run-id", run,
+    ]
     request = _request.get()
-    if request:
-        request.phase = "dispatched_uncertain"
-    pid = spawn_detached_supervisor(root, job, number, cmd)
-    if request:
-        request.phase = "dispatched"
+    with (directory / "supervisor.log").open("ab") as log:
+        launch = (argv, log)
+        _dispatched(job, number, run)
+        if request:
+            request.phase = "dispatched_uncertain"
+        pid = spawn_detached_supervisor(root, job, number, launch)
+        if request:
+            request.phase = "dispatched"
     return pid
 
 
@@ -5012,12 +5028,12 @@ def _start(args: argparse.Namespace, source: Optional[Dict[str, Any]]) -> int:
     if foreign and not args.worktree and args.mode != "readonly" and not allow_foreign:
         return _error_json("foreign_managed_worktree", "Specify --allow-foreign-worktree to write here.",
                            exit_code=2, blockingJobId=foreign)
-    branch = run_git(work_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])[1] if is_git else ""
+    branch = _checkout_branch(work_dir) if is_git else None
     base_dirty = bool(is_git and run_git(work_dir, ["status", "--porcelain"])[1])
     target_path = str(delegations_dir / "worktrees" / job_id) if args.worktree else work_dir
     scope = dict(
         target_mode=args.mode, target_repo_identity=repo_common_dir,
-        target_branch_or_worktree={"branch": None if args.worktree else branch, "workDir": target_path},
+        target_branch_or_worktree={"branch": None if args.worktree else branch, "workDir": repo_root},
         target_session_scope=root_id or parent_id,
     )
     metadata = {}
@@ -5093,8 +5109,10 @@ def _start(args: argparse.Namespace, source: Optional[Dict[str, Any]]) -> int:
                 else:
                     work_dir = str(wt_path)
                     managed_worktree = True
-                    if detect_git_info(work_dir)[2] != base_commit:
-                        raise ValueError("Managed worktree HEAD differs from baseCommit")
+                    valid_git, verified_root, head = detect_git_info(work_dir)
+                    if not valid_git or head != base_commit or verified_root != checkout:
+                        raise ValueError("Managed worktree root or HEAD differs from requested checkout")
+                    checkout = verified_root
             elif not os.path.isdir(work_dir):
                 raise ValueError("Checkout disappeared before launch")
 
@@ -5525,7 +5543,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
     deadline = wait_start_m + timeout_sec
     next_heartbeat_at = wait_start_m + eff_heartbeat if eff_heartbeat > 0.0 else 0.0
 
-    while m.get("state") not in TERMINAL_STATES:
+    job_dir = job_dir_for(delegations_dir, args.job_id)
+    while m.get("state") not in TERMINAL_STATES and job_identity_matches(job_dir, m):
         now_m = time.monotonic()
         if eff_heartbeat > 0.0 and now_m >= next_heartbeat_at:
             sys.stderr.write(_format_wait_heartbeat(args.job_id, m, wait_start_m) + "\n")
@@ -5553,25 +5572,24 @@ def cmd_wait(args: argparse.Namespace) -> int:
             time.sleep(sleep_s)
         m = reconcile_manifest_liveness(delegations_dir, args.job_id) or m
 
-    m = sync_session_workdir(delegations_dir, args.job_id, m)
+    if job_identity_matches(job_dir, m):
+        m = sync_session_workdir(delegations_dir, args.job_id, m)
     state = str(m.get("state"))
     result_data: Optional[Dict[str, Any]] = None
-    committed_run_id = m.get("committedResultRunId")
-    manifest_run_id = m.get("runId")
-    rpath_str = m.get("resultPath")
-    is_legacy_v1 = legacy_results(m)
-    expected = bool(committed_run_id and committed_run_id == manifest_run_id)
     integrity = integrity_error = None
-    if (state in VALID_RESULT_STATUSES and (not committed_run_id or not manifest_run_id)
-            and (state != "failed" or committed_run_id or m.get("committedResultSha256"))
-            and any(k in m for k in ("resultSchemaVersion", "committedResultSha256", "committedRounds"))):
-        expected = True
+    index = m.get("committedRounds")
+    claimed = (m.get("committedResultRunId") or m.get("committedResultSha256")
+               or (isinstance(index, dict) and str(m.get("round")) in index))
+    indexed = m.get("schemaVersion") == 2 or any(
+        key in m for key in ("resultSchemaVersion", "committedResultSha256", "committedRounds")
+    )
+    expected = (not job_identity_matches(job_dir, m)
+                or (state in VALID_RESULT_STATUSES and (bool(claimed) or (indexed and state != "failed"))))
     if expected:
-        verified = verify_current_result(job_dir_for(delegations_dir, args.job_id), m)
+        verified = verify_current_result(job_dir, m)
         integrity, integrity_error = verified.integrity, verified.error
         result_data = verified.payload
-    elif is_legacy_v1 and state in VALID_RESULT_STATUSES and isinstance(rpath_str, str) and rpath_str:
-        job_dir = Path(m.get("jobDir") or job_dir_for(delegations_dir, args.job_id))
+    elif legacy_results(m) and state in VALID_RESULT_STATUSES:
         stored = verify_legacy_result(job_dir, m)
         if stored.integrity == "ok":
             result_data, integrity = stored.payload, "ok"
@@ -5626,9 +5644,16 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
 
 def _history_unconfirmed(m: Dict[str, Any]) -> bool:
-    return bool(m.get("injectUncertain") or
-                ("handoffDeliveryState" in m and m["handoffDeliveryState"] != "delivered")
-                or (m.get("handoffFromJobId") and not m.get("handoffDelivery")))
+    if m.get("injectUncertain"):
+        return True
+    if "handoffDeliveryState" in m:
+        return m["handoffDeliveryState"] != "delivered"
+    if not (m.get("handoffFromJobId") or m.get("handoffDelivery")):
+        return False
+    timings = m.get("timings")
+    return not (m.get("committedResultRunId") or m.get("committedRounds")
+                or (isinstance(timings, dict) and timings.get("turnCompletedAt"))
+                or (m.get("lastTurnId") and m.get("state") in ("done", "need_parent_input", "blocked")))
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
@@ -5834,6 +5859,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
             "Could not find codex binary via $CODEX_BIN, PATH, or ChatGPT.app fallback.",
         )
 
+    if m.get("isWorktree") and not m.get("managedWorktree") and not m.get("checkoutRealpath"):
+        return _error_json("invalid_repo", "No verified exec worktree was recorded")
     m = sync_session_workdir(delegations_dir, args.job_id, m)
     work_dir = str(m.get("workDir") or "")
     repo_root = str(m.get("repoRoot") or work_dir)
@@ -5857,14 +5884,20 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if mode not in SUPPORTED_MODES or mode != initial.get("mode"):
         return _error_json("invalid_mode", "Missing, invalid, or changed permission mode.")
     checkout = _checkout(m)
-    if is_worktree and not managed_worktree and backend == "exec":
-        valid, actual_root, _ = detect_git_info(work_dir)
-        if not valid or actual_root != checkout:
-            return _error_json("invalid_repo", "Unverified exec worktree root")
     if not checkout or not os.path.isdir(work_dir):
         return _error_json("invalid_repo", "Missing resume checkout")
+    is_git, actual_root, _ = detect_git_info(work_dir)
+    common_dir = detect_git_common_dir(work_dir, actual_root)
+    if (actual_root != checkout or (m.get("repoCommonDir")
+                                   and os.path.realpath(m["repoCommonDir"]) != common_dir)):
+        return _error_json("invalid_repo", "Resume checkout changed")
+    if is_worktree and not managed_worktree:
+        source_git, source = workspace.resolve_checkout_root(repo_root)
+        if (not m.get("checkoutRealpath") or not is_git or not source_git or checkout == source
+                or detect_git_common_dir(checkout) != detect_git_common_dir(source)):
+            return _error_json("invalid_repo", "Unverified exec worktree root")
     uses_repo_lock = mode != "readonly"
-    is_git, _, _ = detect_git_info(work_dir)
+    branch = _checkout_branch(work_dir) if is_git else None
     prev_round = int(m.get("round") or 1)
     new_round = prev_round + 1
     run_id = generate_run_id(new_round)
@@ -5914,15 +5947,18 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 return None
             if (disk.get("takeoverPending") or disk.get("takeover") or disk.get("quarantined")
                     or disk.get("mode") != mode or _history_unconfirmed(disk) or disk.get("runId") != m.get("runId")
-                    or _checkout(disk) != checkout):
+                    or _checkout(disk) != checkout or disk.get("workDir") != work_dir
+                    or disk.get("checkoutRealpath") != m.get("checkoutRealpath")):
                 race_error = ("resume_blocked", "Job changed or requires handback before resume.", 2)
                 return None
             disk.update(tokenUsage=None, roundTokenUsage=None, contextWindowFillPct=None,
                         lastInputFillPct=None, handoffRecommended=False, roundDiffStat=None,
                         resultSchemaVersion=2, committedResultSha256=None, steerReceipts=[],
-                        checkoutRealpath=checkout, stopEvidence=None, abandoned=False)
+                        checkoutRealpath=checkout, repoCommonDir=common_dir, branch=branch or None,
+                        stopEvidence=None, abandoned=False)
             disk.pop("physicalStopProven", None)
             disk.pop("childPgid", None)
+            disk.pop("supervisorPgid", None)
             disk.pop("pgid", None)
             disk["harness"] = HARNESS_NAME
             disk["backend"] = backend
@@ -6039,7 +6075,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 "timingsFile": str(timings_file),
                 "images": list(images),
                 "resumeThreadId": thread_id,
-                "repoCommonDir": m.get("repoCommonDir"),
+                "repoCommonDir": common_dir,
                 "repoRoot": repo_root,
                 "isWorktree": is_worktree,
                 "managedWorktree": managed_worktree,
@@ -6739,7 +6775,8 @@ def _handoff_snapshot_key(
     raw_pre_ids = manifest.get("preSubmitTurnIds")
     pre_ids_key = tuple(raw_pre_ids) if isinstance(raw_pre_ids, list) else None
     return (
-        manifest.get("pgid"), manifest.get("childPgid"), manifest.get("supervisorPgid"),
+        manifest.get("childSpawnPending"), manifest.get("pgid"),
+        manifest.get("childPgid"), manifest.get("supervisorPgid"),
         manifest.get("childPid"),
         manifest.get("childPidStartTime"),
         manifest.get("supervisorPid"),
@@ -6892,9 +6929,9 @@ def _stop_job_processes_and_verify(
     handoff_committed = False
 
     for _attempt in range(max(1, int(max_handoff_passes))):
-        child_pid = cur_m.get("childPid")
+        child_pid = cur_m.get("childPid") or cur_m.get("childPgid")
         child_start = cur_m.get("childPidStartTime")
-        sup_pid = cur_m.get("supervisorPid")
+        sup_pid = cur_m.get("supervisorPid") or cur_m.get("supervisorPgid")
         sup_start = cur_m.get("supervisorPidStartTime")
         launcher_pid = cur_m.get("launcherPid")
         launcher_start = cur_m.get("launcherPidStartTime")
@@ -6918,6 +6955,7 @@ def _stop_job_processes_and_verify(
                 force_sig=signal.SIGKILL,
                 force_wait=0.5,
                 delivered_signals=delivered, expected_start_time=child_start,
+                started_at=cur_m.get("startedAt"),
             )
             if local_child_stopped:
                 stopped_child_ids.add(child_key)
@@ -6948,6 +6986,7 @@ def _stop_job_processes_and_verify(
                 fallback_sig=signal.SIGKILL,
                 fallback_wait=0.5,
                 delivered_signals=delivered, expected_start_time=sup_start,
+                started_at=cur_m.get("startedAt"),
             )
             if sup_stopped:
                 stopped_sup_ids.add(sup_key)
@@ -6994,7 +7033,7 @@ def _stop_job_processes_and_verify(
                         wait_seconds=1.0,
                         fallback_sig=signal.SIGKILL,
                         fallback_wait=0.5,
-                        delivered_signals=delivered, expected_start_time=launcher_start,
+                        delivered_signals=delivered, expected_start_time=launcher_start, private_group=False,
                     )
                     if launcher_stopped:
                         stopped_launcher_ids.add(launcher_key)
@@ -7758,11 +7797,18 @@ def cmd_handback(args: argparse.Namespace) -> int:
     m = _job_snapshot(root, args.job_id)
 
     def apply(disk: Dict[str, Any]) -> Dict[str, Any]:
+        recorded = disk.get("takeover") or {}
+        if not isinstance(recorded, dict):
+            raise workspace.CheckoutStateError("Invalid takeover record")
+        if args.epoch is not None and recorded and recorded.get("epoch") != args.epoch:
+            raise workspace.CheckoutStateError("Takeover epoch mismatch")
         if not workspace.handback_takeover(root, _checkout(disk), job_id=args.job_id,
                                            epoch=args.epoch, clear_stale=args.clear_stale):
-            if (disk.get("state") != "human_takeover" or disk.get("takeover")
-                    or disk.get("takeoverPending") or args.clear_stale or args.epoch):
-                raise workspace.CheckoutStateError("No takeover to hand back")
+            # The previous attempt may have retired the holder before writing the manifest.
+            if (not workspace.manual_takeover(disk) or disk.get("takeoverPending")
+                    or (args.epoch is not None and not recorded.get("epoch"))
+                    or (args.clear_stale and recorded.get("kind") != "exec")):
+                raise workspace.CheckoutStateError("No matching takeover to hand back")
         disk.update(takeover=None, takeoverPending=False, handedBackAt=now_iso(), state="cancelled")
         return disk
 
@@ -7855,9 +7901,10 @@ def _deletion_blocker(root: Path, path: str) -> Optional[str]:
 
 
 @contextmanager
-def _cleanup_guard(root: Path, job: str, worktree: Optional[str]) -> Iterator[Optional[str]]:
+def _cleanup_guard(root: Path, job: str, worktree: Optional[str],
+                   checkout: Optional[str] = None) -> Iterator[Optional[str]]:
     if not worktree:
-        with file_flock(manifest_lock_path_for(root, job)):
+        with _spawn_guard(root, checkout, job):
             yield None
         return
     with workspace.checkout_flock(root, worktree):
@@ -7967,7 +8014,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     delegations_dir = get_delegations_dir()
     max_age_sec = max_age_hours * 3600.0
     dry_run = bool(args.dry_run)
-    prune = getattr(args, "prune_git", False) or (force_worktree and not worktree_only)
+    prune = bool(getattr(args, "prune_git", False))
     if getattr(args, "repair_corrupt_lock", None):
         report = workspace.repair_corrupt_checkout_lock(
             delegations_dir, args.repair_corrupt_lock, dry_run=dry_run,
@@ -8009,6 +8056,23 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     kept_jobs = 0
     removed_locks: List[str] = []
     repos_to_prune: Set[Tuple[str, bool]] = set()
+
+    if not targeted_mode and not worktree_only:
+        check = _holder_checker(delegations_dir)
+        for checkout, name in checkout_paths.items():
+            with workspace.checkout_flock(delegations_dir, checkout) if not dry_run else nullcontext():
+                state = workspace.inspect_checkout_state(delegations_dir, checkout, locked=False)
+                if not state:
+                    continue
+                if state.writer and check(state.writer) == "dead":
+                    if not dry_run:
+                        release_repo_lock(delegations_dir, checkout, state.writer.job_id,
+                                          state.writer.round, state.writer.run_id)
+                    removed_locks.append(name)
+                for reader in state.readers.values():
+                    if not dry_run and check(reader) == "dead":
+                        workspace.unregister_checkout_reader(delegations_dir, checkout, reader.job_id,
+                                                             expected_run_id=reader.run_id)
 
     def _record_blocked_job(
         cur_m: Dict[str, Any], jid: str, reason: str, *, always_report: bool = False
@@ -8228,7 +8292,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         observed_run_id = m.get("runId")
 
         wt_path = m.get("workDir") if m.get("managedWorktree") else None
-        with _cleanup_guard(delegations_dir, job_id, wt_path) as blocker:
+        checkout = _checkout(m)
+        with _cleanup_guard(delegations_dir, job_id, wt_path, checkout) as blocker:
             if blocker:
                 kept_jobs += 1
                 _record_blocked_job(m, job_id, blocker, always_report=True)
@@ -8246,7 +8311,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 kept_jobs += 1
                 _record_blocked_job(cur, job_id, "job_active")
                 continue
-            if cur.get("round") != observed_round or cur.get("runId") != observed_run_id:
+            if (cur.get("round") != observed_round or cur.get("runId") != observed_run_id
+                    or _checkout(cur) != checkout):
                 kept_jobs += 1
                 _record_blocked_job(cur, job_id, "job_changed_concurrently")
                 continue
@@ -8362,6 +8428,17 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                     run_id=cur.get("runId"),
                 )
 
+            if checkout and not wt_path:
+                state = workspace.inspect_checkout_state(delegations_dir, checkout)
+                reader = state.readers.get(job_id) if state else None
+                if reader:
+                    if (not observed_run_id or reader.run_id != observed_run_id
+                            or _holder_checker(delegations_dir)(reader) != "dead"):
+                        kept_jobs += 1
+                        _record_blocked_job(cur, job_id, "active_readers", always_report=True)
+                        continue
+                    workspace.unregister_checkout_reader(delegations_dir, checkout, job_id,
+                                                         expected_run_id=observed_run_id)
             report = workspace.delete_job_manifest_then_dir(entry, job_dir_for(delegations_dir, job_id))
             partial_failures.extend(report["partialFailures"])
             if report["manifestDeleted"]:
@@ -8484,22 +8561,6 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             )
 
     if not targeted_mode and not worktree_only:
-        check = _holder_checker(delegations_dir)
-        for checkout, name in checkout_paths.items():
-            with workspace.checkout_flock(delegations_dir, checkout) if not dry_run else nullcontext():
-                state = workspace.inspect_checkout_state(delegations_dir, checkout, locked=False)
-                if not state:
-                    continue
-                if state.writer and check(state.writer) == "dead":
-                    if not dry_run:
-                        release_repo_lock(delegations_dir, checkout, state.writer.job_id,
-                                          state.writer.round, state.writer.run_id)
-                    removed_locks.append(name)
-                for reader in state.readers.values():
-                    if not dry_run and check(reader) == "dead":
-                        workspace.unregister_checkout_reader(delegations_dir, checkout, reader.job_id,
-                                                             expected_run_id=reader.run_id)
-
         receipts = ReceiptStore(delegations_dir).prune_expired_receipts(
             max_age_sec, protected, dry_run=dry_run, scan_cutoff=scan_cutoff,
             is_protected=_is_manifest_process_alive,

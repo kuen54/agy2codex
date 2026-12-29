@@ -356,7 +356,7 @@ def compute_file_sha256(path: Path) -> str:
 class ResultVerification:
     integrity: Literal[
         "ok", "missing", "io_error", "decode_error", "digest_mismatch",
-        "schema_invalid", "status_mismatch", "error",
+        "schema_invalid", "status_mismatch", "run_mismatch", "error",
     ]
     payload: Optional[Dict[str, Any]] = None
     sha256: Optional[str] = None
@@ -767,6 +767,17 @@ class RoundCommitRecord(_JsonRecord):
     base_commit: Optional[str] = None
     diff_stat_from_base: Optional[str] = None
     ended_at: Optional[str] = None
+    job_id: Optional[str] = None
+    repo_common_dir: Optional[str] = None
+    checkout_realpath: Optional[str] = None
+    branch: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        raw = super().to_dict()
+        if self.job_id is None:
+            for key in ("jobId", "repoCommonDir", "checkoutRealpath", "branch"):
+                raw.pop(key)
+        return raw
 
     def __post_init__(self) -> None:
         _require_positive("round", self.round)
@@ -785,6 +796,8 @@ class RoundCommitRecord(_JsonRecord):
             ):
                 raise ValueError("resultSha256 must contain 64 hex characters")
         _optional_strings(
+            jobId=self.job_id, repoCommonDir=self.repo_common_dir,
+            checkoutRealpath=self.checkout_realpath, branch=self.branch,
             turnId=self.turn_id, baseCommit=self.base_commit,
             diffStatFromBase=self.diff_stat_from_base, endedAt=self.ended_at,
         )
@@ -800,6 +813,8 @@ def has_pending_stop(manifest: Optional[Dict[str, Any]]) -> bool:
     """Return True if an earlier cancel/takeover failed to confirm stoppage for the current runId."""
     if not isinstance(manifest, dict):
         return False
+    if manifest.get("childSpawnPending"):
+        return True
     if manifest.get("abandoned") and manifest.get("physicalStopProven") is not True:
         return True
     if not manifest.get("stopPending"):
@@ -825,15 +840,30 @@ def legacy_results(m: Mapping[str, Any]) -> bool:
     ))
 
 
+def job_identity_matches(directory: Path, manifest: Mapping[str, Any]) -> bool:
+    """The caller supplies jobs/<requested ID>, never a manifest-selected path."""
+    claimed = manifest.get("jobDir", str(directory))
+    try:
+        return (manifest.get("jobId") == directory.name and not directory.is_symlink()
+                and isinstance(claimed, str) and os.path.isabs(claimed)
+                and os.path.realpath(claimed) == os.path.realpath(directory))
+    except (ValueError, OSError):
+        return False
+
+
 def verify_legacy_result(directory: Path, m: Mapping[str, Any]) -> ResultVerification:
     """Only an unfenced v1 result mirrored by result.json has legacy authority."""
     path = m.get("resultPath")
     number = m.get("round", 1)
     state = m.get("state")
-    if (legacy_results(m) and state in VALID_RESULT_STATUSES and _is_int(number) and number > 0
-            and isinstance(path, str) and Path(path) in (directory / "result.json", directory / f"round-{number}-result.json")
-            and not Path(path).is_symlink() and not os.path.lexists(round_record_path(directory, number))):
-        stored = verify_committed_result_bytes(Path(path), expected_schema_version=1, expected_status=state)
+    if (job_identity_matches(directory, m) and legacy_results(m) and state in VALID_RESULT_STATUSES and _is_int(number) and number > 0
+            and isinstance(path, str) and "\0" not in path
+            and Path(path).name in ("result.json", f"round-{number}-result.json")
+            and os.path.realpath(Path(path).parent) == os.path.realpath(directory)
+            and not (directory / Path(path).name).is_symlink()
+            and not os.path.lexists(round_record_path(directory, number))):
+        stored = verify_committed_result_bytes(directory / Path(path).name, expected_schema_version=1,
+                                               expected_status=state)
         if stored.integrity == "ok":
             latest = verify_committed_result_bytes(directory / "result.json", expected_schema_version=1,
                                                    expected_status=state)
@@ -843,7 +873,12 @@ def verify_legacy_result(directory: Path, m: Mapping[str, Any]) -> ResultVerific
 
 
 def round_binding(record: RoundCommitRecord) -> Dict[str, Any]:
-    return dict(round=record.round, runId=record.run_id, state=record.state,
+    # Preserve the exact binding of pre-identity records.
+    identity = {} if record.job_id is None else dict(
+        jobId=record.job_id, repoCommonDir=record.repo_common_dir,
+        checkoutRealpath=record.checkout_realpath, branch=record.branch,
+    )
+    return dict(**identity, round=record.round, runId=record.run_id, state=record.state,
                 schemaVersion=record.schema_version, resultPath=record.result_path,
                 resultSha256=record.result_sha256)
 
@@ -854,7 +889,9 @@ def verify_indexed_round(directory: Path, manifest: Mapping[str, Any], number: i
     expected = f"round-{number}-result.json"
     index = manifest.get("committedRounds")
     entry = index.get(str(number)) if isinstance(index, dict) else None
-    if (not record.committed or record.round != number or record.result_path != expected
+    if (not job_identity_matches(directory, manifest)
+            or (record.job_id is not None and record.job_id != directory.name)
+            or not record.committed or record.round != number or record.result_path != expected
             or entry != round_binding(record) or type(entry["round"]) is not int
             or type(entry["schemaVersion"]) is not int or (directory / expected).is_symlink()):
         return ResultVerification("error", error="Missing or inconsistent round commit")
@@ -865,6 +902,10 @@ def verify_indexed_round(directory: Path, manifest: Mapping[str, Any], number: i
 
 
 def verify_current_result(directory: Path, m: Mapping[str, Any]) -> ResultVerification:
+    if not job_identity_matches(directory, m):
+        return ResultVerification("error", error="Job identity mismatch")
+    if m.get("committedResultRunId") and m["committedResultRunId"] != m.get("runId"):
+        return ResultVerification("run_mismatch", error="Committed result belongs to another run")
     n = m.get("round")
     digest = m.get("committedResultSha256")
     if (not _is_int(n) or n < 1 or not m.get("runId") or m.get("committedResultRunId") != m["runId"]

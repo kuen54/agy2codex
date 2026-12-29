@@ -2560,6 +2560,40 @@ class TestStdioAppServerIntegration(unittest.TestCase):
         self.assertEqual(result.steer_receipts[0]["observedItemId"], "current")
         self.assertEqual(result.steer_receipts[0]["observationOutcome"], "delivered")
 
+    def test_r2_stalled_drain_without_thread_read_is_unverifiable(self):
+        client = mock.Mock(_reader_drained=threading.Event(), _eof_event=threading.Event())
+        self.assertIs(asb.AppServerClient.drain_notifications(client, 0), False)
+        client._eof_event.set()
+        self.assertIs(asb.AppServerClient.drain_notifications(client, 0), True)
+
+        paths = []
+        def steer(_turn):
+            reply = asb.send_control_command(paths[0], {"cmd": "steer", "message": "more", "clientId": "cid"})
+            self.assertTrue(reply["ok"])
+
+        original = asb.NotificationNormalizer._observe_item
+        def defer_echo(normalizer, key, item, **kwargs):
+            if item.get("clientId") == "cid":
+                item = dict(item, clientId="other")
+            original(normalizer, key, item, **kwargs)
+
+        with mock.patch.object(asb.NotificationNormalizer, "_observe_item", defer_echo), \
+                mock.patch.object(asb.AppServerClient, "drain_notifications", return_value=False) as drain, \
+                mock.patch.object(asb.AppServerClient, "thread_read", side_effect=asb.AppServerError("timeout")):
+            result = asb.run_app_server_round(self._v2_config("delivery_ordered"),
+                on_control_socket_ready=lambda path, _: paths.append(path), on_turn_ready=steer)
+        self.assertEqual(drain.call_count, 2)
+        receipt, = result.steer_receipts
+        self.assertEqual((receipt["rpcOutcome"], receipt["observationOutcome"]), ("acked", "unverifiable"))
+
+    def test_r2_fork_rejects_extra_turn_after_explicit_boundary(self):
+        cfg = self._v2_config("fork_ok", session_op="fork", fork_source_thread_id="source",
+                              fork_last_turn_id="a")
+        result = asb.run_app_server_round(cfg)
+        self.assertFalse(result.ok)
+        self.assertNotIn("turn/start", [r["method"] for r in self._v2_rpcs()])
+        self.assertIn("prefix", result.error_message)
+
     def test_gate_c3_truncated_child_history_is_unknown(self):
         cfg = self._v2_config("fork_partial", session_op="fork", fork_source_thread_id="source")
         result = asb.run_app_server_round(cfg)

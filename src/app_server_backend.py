@@ -49,6 +49,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
+import agy2codex_workspace as workspace
+
 # ---------------------------------------------------------------------------
 # Constants & Exceptions
 # ---------------------------------------------------------------------------
@@ -624,6 +626,7 @@ class AppServerClient:
         self._callback_error: Optional[Exception] = None
 
         self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._proc_start: Optional[str] = None
         self._sock: Optional[socket.socket] = None
         self._stderr_fh: Optional[Any] = None
         self._reader_thread: Optional[threading.Thread] = None
@@ -702,7 +705,7 @@ class AppServerClient:
                     raise AppServerTransportError(
                         f"Failed to spawn codex app-server: {exc}"
                     ) from exc
-                except Exception:
+                except BaseException:
                     if self._stderr_fh is not None:
                         try:
                             self._stderr_fh.close()
@@ -711,6 +714,7 @@ class AppServerClient:
                         self._stderr_fh = None
                     raise
                 assert self._proc is not None
+                self._proc_start = workspace.pid_start_time(self._proc.pid)
                 assert self._proc.stdin is not None
                 assert self._proc.stdout is not None
                 os.set_blocking(self._proc.stdin.fileno(), False)
@@ -738,7 +742,7 @@ class AppServerClient:
         except Exception:
             if self._proc is not None:
                 try:
-                    self._proc.kill()
+                    workspace.signal_owned_child(self._proc, signal.SIGKILL, self._proc_start)
                     self._proc.wait(timeout=1.0)
                 except Exception:
                     pass
@@ -1370,12 +1374,13 @@ class AppServerClient:
 
     # -- Reader loop & teardown --
 
-    def drain_notifications(self, timeout: float = 1.0) -> None:
+    def drain_notifications(self, timeout: float = 1.0) -> bool:
         """Wake the reader and wait until it finishes all currently readable lines."""
         self._reader_drained.clear()
-        if not self._eof_event.is_set():
-            self._signal_read_wakeup()
-            self._reader_drained.wait(timeout)
+        if self._eof_event.is_set():
+            return True
+        self._signal_read_wakeup()
+        return self._reader_drained.wait(timeout) or self._eof_event.is_set()
 
     def _iter_raw_lines(self) -> Any:
         buf = bytearray()
@@ -1627,7 +1632,7 @@ class AppServerClient:
 
             if proc.poll() is None:
                 try:
-                    proc.send_signal(signal.SIGTERM)
+                    workspace.signal_owned_child(proc, signal.SIGTERM, self._proc_start)
                 except OSError:
                     pass
                 term_deadline = time.monotonic() + max(0.1, float(terminate_timeout))
@@ -1642,9 +1647,9 @@ class AppServerClient:
                     except subprocess.TimeoutExpired:
                         pass
 
-            if proc.poll() is None:
+            if proc.poll() is None or workspace.group_identity(proc.pid, self._proc_start) == "alive":
                 try:
-                    proc.kill()
+                    workspace.signal_owned_child(proc, signal.SIGKILL, self._proc_start)
                 except OSError:
                     pass
                 try:
@@ -2373,7 +2378,7 @@ class NotificationNormalizer:
             return [dict(r) for r in self._turn_states[key].steers.values()]
 
     def finalize_steer_receipts(
-        self, *, turn_completed_cleanly: bool,
+        self, *, turn_completed_cleanly: bool, notifications_drained: bool = False,
         thread_items: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         with self._dispatch_lock:
@@ -2390,6 +2395,7 @@ class NotificationNormalizer:
                 # Silence is inconclusive on servers that never echo client IDs.
                 absent = rpc == "rejected" or (
                     rpc == "acked" and turn_completed_cleanly and ts._server_echoed_client_id
+                    and (notifications_drained or thread_items is not None)
                 )
                 outcome = "not_observed" if absent else "unverifiable"
                 if receipt["observationOutcome"] != outcome:
@@ -5733,9 +5739,12 @@ def run_app_server_round(
                     client, tid, thread_obj, op, is_unix, config.rpc_timeout,
                 )
 
-                if source_prefix and (not pre_submit_turn_ids
-                        or pre_submit_turn_ids[:len(source_prefix)] != source_prefix
-                        or len(set(pre_submit_turn_ids)) != len(pre_submit_turn_ids)):
+                if (source_prefix is not None and pre_submit_turn_ids is not None
+                        and pre_submit_turn_ids != source_prefix):
+                    # A truncated tail cannot certify the baseline. A history
+                    # outside the selected boundary must never reach turn/start.
+                    if source_prefix[-len(pre_submit_turn_ids):] != pre_submit_turn_ids:
+                        raise AppServerError("Fork history differs from the requested source prefix")
                     pre_submit_turn_ids = None
 
                 with state_lock:
@@ -6116,8 +6125,9 @@ def run_app_server_round(
             if control_server is not None:
                 control_server.stop()
             items = None
+            drained = False
             if client is not None:
-                client.drain_notifications()
+                drained = client.drain_notifications()
                 pending = any(r["rpcOutcome"] in ("acked", "rpc_timeout", "disconnected")
                               and r["observationOutcome"] != "delivered"
                               for r in normalizer.get_steer_receipts())
@@ -6134,10 +6144,10 @@ def run_app_server_round(
                                     break
                     except (AppServerError, OSError, ValueError, TypeError):
                         pass
-                    client.drain_notifications()
+                    drained = client.drain_notifications()
             receipts = normalizer.finalize_steer_receipts(
                 turn_completed_cleanly=turn_status == "completed" and turn_confirmed_terminal,
-                thread_items=items,
+                thread_items=items, notifications_drained=drained,
             )
         except Exception as exc:
             receipts = normalizer.get_steer_receipts()
