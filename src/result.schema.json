@@ -8,7 +8,9 @@
     "verification",
     "question_for_parent",
     "options",
-    "blocker_reason"
+    "blocker_reason",
+    "discovered_invariants",
+    "tried_and_rejected"
   ],
   "properties": {
     "status": {
@@ -76,6 +78,24 @@
         "null"
       ],
       "description": "Concise root cause when status is blocked or failed; null otherwise."
+    },
+    "discovered_invariants": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "string",
+        "maxLength": 240
+      },
+      "description": "Newly confirmed codebase invariants or conventions, citing file:line when relevant."
+    },
+    "tried_and_rejected": {
+      "type": "array",
+      "maxItems": 6,
+      "items": {
+        "type": "string",
+        "maxLength": 240
+      },
+      "description": "Approaches tried and rejected with brief root causes to help later rounds avoid repeating them."
     }
   }
 }

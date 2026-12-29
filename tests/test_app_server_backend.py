@@ -17,6 +17,8 @@ import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
@@ -27,6 +29,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import agy2codex as dc
+import agy2codex_common as common
+import agy2codex_receipts as receipts
 import app_server_backend as asb
 
 
@@ -78,6 +82,7 @@ MOCK_CODEX_SCRIPT = textwrap.dedent(
     active_thread_id = None
     turn_counter = 0
     steers_received = []
+    deferred_steers = []
     interrupt_event = threading.Event()
     steer_event = threading.Event()
     server_req_id = 9000
@@ -120,6 +125,8 @@ MOCK_CODEX_SCRIPT = textwrap.dedent(
 
     def run_turn_worker(thread_id, turn_id, turn_params):
         global active_turn_id
+        if scenario.startswith("delivery_"):
+            return  # The steer handler controls exact notification/ACK ordering.
         time.sleep(0.02)
         send({
             "method": "turn/started",
@@ -668,6 +675,13 @@ MOCK_CODEX_SCRIPT = textwrap.dedent(
                 active_turn_id = None
             return
 
+        if scenario == "compaction":
+            for method in ("item/started", "item/completed", "item/completed"):
+                send({"method": method, "params": {
+                    "threadId": thread_id, "turnId": turn_id,
+                    "item": {"type": "contextCompaction", "id": "c1"},
+                }})
+
         # Default: happy_full / resume
         send({
             "method": "turn/plan/updated",
@@ -910,6 +924,51 @@ MOCK_CODEX_SCRIPT = textwrap.dedent(
             })
             continue
 
+        if method == "thread/inject_items":
+            if scenario == "inject_disconnect":
+                os._exit(0)
+            if scenario == "inject_timeout":
+                continue
+            if scenario == "inject_ok":
+                send({"id": req_id, "result": {}})
+            elif scenario == "inject_variant":
+                send({"id": req_id, "error": {
+                    "code": -32600, "message": "unknown variant thread/inject_items",
+                }})
+            elif scenario == "inject_invalid":
+                send({"id": req_id, "error": {"code": -32600, "message": "invalid params"}})
+            else:
+                send({"id": req_id, "error": {"code": -32601, "message": "Method not found"}})
+            continue
+
+        if method in ("thread/read", "thread/fork") and scenario.startswith("fork_"):
+            tid = params["threadId"]
+            history = [{"id": "a", "status": "completed"}, {"id": "b", "status": "completed"}]
+            thread = {"id": tid, "turns": history}
+            if method == "thread/fork":
+                if scenario != "fork_same":
+                    thread["id"] = "child"
+                if scenario in ("fork_read", "fork_empty"):
+                    thread["turns"] = []
+                if scenario == "fork_missing":
+                    del thread["turns"]
+            elif tid == "source":
+                if scenario == "fork_wrong":
+                    thread["id"] = "unrelated"
+                if scenario == "fork_malformed":
+                    history.append({"status": "completed"})
+                if scenario == "fork_active_only":
+                    history.clear()
+                history.append({"id": "active", "status": "inProgress"})
+            elif scenario == "fork_missing":
+                del thread["turns"]
+            elif scenario == "fork_empty":
+                thread["turns"] = []
+            if scenario == "fork_partial" and thread["id"] == "child":
+                thread["turns"] = history[1:]
+            send({"id": req_id, "result": {"thread": thread}})
+            continue
+
         if method == "thread/resume":
             if scenario == "resume_empty_resp":
                 send({"id": req_id, "result": {}})
@@ -972,11 +1031,51 @@ MOCK_CODEX_SCRIPT = textwrap.dedent(
                 })
                 continue
             steers_received.append(params.get("input"))
+            if scenario == "delivery_busy":
+                deferred_steers.append(req_id)
+                if len(deferred_steers) == 2:
+                    send({"method": "thread/tokenUsage/updated", "params": {
+                        "threadId": active_thread_id, "turnId": cur, "tokenUsage": {"total": {}},
+                    }})
+                continue
+            if scenario.startswith("delivery_"):
+                item = {"type": "userMessage", "id": "user1"}
+                if scenario not in ("delivery_legacy", "delivery_timeout", "delivery_rejected"):
+                    item["clientId"] = params["clientUserMessageId"]
+                if scenario == "delivery_disconnect":
+                    os._exit(0)
+                ack = {"id": req_id, "result": {"turnId": cur}}
+                if scenario == "delivery_rejected":
+                    send({"id": req_id, "error": {"code": -32602, "message": "rejected"}})
+                if scenario in ("delivery_ordered", "delivery_legacy"):
+                    send(ack)
+                if scenario != "delivery_turn_first":
+                    for method in ("item/started", "item/completed"):
+                        send({"method": method, "params": {
+                            "threadId": active_thread_id, "turnId": cur, "item": item,
+                        }})
+                send({"method": "turn/completed", "params": {
+                    "threadId": active_thread_id,
+                    "turn": {"id": cur, "status": "completed",
+                             "items": [item] if scenario == "delivery_turn_first" else []},
+                }})
+                if scenario in ("delivery_item_first", "delivery_turn_first"):
+                    send(ack)
+                continue
             send({"id": req_id, "result": {"turnId": cur}})
             steer_event.set()
             continue
 
         if method == "turn/interrupt":
+            if scenario == "delivery_busy":
+                send({"id": req_id, "result": {}})
+                send({"method": "turn/completed", "params": {
+                    "threadId": active_thread_id,
+                    "turn": {"id": active_turn_id, "status": "interrupted", "items": []},
+                }})
+                for pending_id in deferred_steers:
+                    send({"id": pending_id, "result": {"turnId": active_turn_id}})
+                continue
             if scenario == "interrupt_rpc_error":
                 send({
                     "id": req_id,
@@ -1357,6 +1456,345 @@ class _MockUnixAppServer:
                 conn.close()
             except OSError:
                 pass
+
+
+class TestReceipts(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.store = receipts.ReceiptStore(self.root)
+
+    def test_intent_hash_paths_contents_and_runtime_exclusions(self):
+        digest = receipts.compute_request_payload_hash
+        repo = self.root / "repo"
+        repo.mkdir()
+        link = self.root / "link"
+        link.symlink_to(repo)
+        spec = repo / "spec"
+        spec.write_bytes("任务\n".encode())
+        image = repo / "shot"
+        image.write_bytes(b"A")
+        params = dict(repo=repo, spec_text="任务\n", images=[image, spec], model=" ASTRA ",
+                      effort=" HIGH ", service_tier=" fast ", disabled_plugin_ids=[" a "])
+        expected = digest(" START ", params)
+        dynamic = "baseCommit base_commit head headCommit head_commit round round_num runId run_id requestId request_id timestamp createdAt updatedAt dryRun dry_run timeout"
+        self.assertEqual(expected, digest("start", {
+            "repo": link, "specFile": spec, "images": [image, spec], "model": "astra",
+            "effort": "high", "serviceTier": "priority", "disabledPluginIds": ["a"],
+            **{key: "different" for key in dynamic.split()},
+        }))
+        self.assertEqual(expected, digest("start", dict(params, spec_file="missing")))
+        for changed in (dict(spec_text="任务"), dict(images=[spec, image]), dict(mode="readonly"),
+                        dict(jobId="job"), dict(model="other"), dict(fromRound=2)):
+            self.assertNotEqual(expected, digest("start", {**params, **changed}))
+        image.write_bytes(b"B")
+        self.assertNotEqual(expected, digest("start", params))
+        with self.assertRaises(FileNotFoundError):
+            digest("start", {"images": [repo / "missing"]})
+        self.assertEqual(digest("steer", {"message_file": spec}),
+                         digest("steer", {"message": "任务\n"}))
+        for aliases in (("default", "standard", "off", "none"), ("inherit", "config")):
+            self.assertEqual(len({digest("start", {"service_tier": x}) for x in aliases}), 1)
+        self.assertEqual(len({digest("start", {"disabledPluginIds": x})
+                              for x in (None, [], ["a"])}), 3)
+
+    def test_lifecycle_and_conflicts(self):
+        store = self.store
+        self.assertEqual(store.receipt_path("req"), self.root / "receipts" /
+                         (hashlib.sha256(b"req").hexdigest()[:24] + ".json"))
+        self.assertEqual(store.get_receipt("req")[0], "missing")
+        self.assertEqual(store.begin_or_replay("req", " Start ", "hash").kind, "execute_new")
+        self.assertTrue(store.abort_pre_spawn("req"))
+        self.assertFalse(store.abort_pre_spawn("req"))
+        store.begin_or_replay("req", "start", "hash")
+        self.assertEqual(store.begin_or_replay("req", "start", "hash").phase, "pre_spawn")
+        store.mark_dispatched("req", job_id="job", round_num=3, run_id="run")
+        pending = store.begin_or_replay("req", "start", "hash")
+        self.assertEqual((pending.kind, pending.phase, pending.job_id),
+                         ("in_progress_or_unknown", "dispatched_uncertain", "job"))
+        self.assertFalse(store.abort_pre_spawn("req"))
+        with self.assertRaises(ValueError):
+            store.complete_receipt("req", exit_code=True, response={})
+        saved = store.complete_receipt("req", exit_code=1, response={"ok": False}, turn_id="turn")
+        self.assertEqual(saved, store.complete_receipt("req", exit_code=1, response={"ok": False}))
+        with self.assertRaises(receipts.ReceiptError):
+            store.complete_receipt("req", exit_code=0, response={"ok": True})
+        replay = store.begin_or_replay("req", "start", "hash")
+        self.assertEqual((replay.kind, replay.exit_code, replay.response),
+                         ("replay_completed", 1, {"ok": False}))
+        self.assertEqual((replay.job_id, replay.round_num, replay.run_id, replay.turn_id),
+                         ("job", 3, "run", "turn"))
+        self.assertFalse(store.abort_pre_spawn("req"))
+        with self.assertRaises(receipts.ReceiptError):
+            store.mark_dispatched("req", job_id="other")
+        for cmd, payload in (("resume", "hash"), ("start", "other")):
+            self.assertEqual(store.begin_or_replay("req", cmd, payload).kind, "payload_mismatch")
+
+    def test_request_id_validation_and_concurrent_claim(self):
+        for bad in (None, 1, "", " ", " a", "a\x00", "a\nb", "a\x7f", "a" * 257):
+            with self.assertRaises(ValueError):
+                self.store.receipt_path(bad)
+        barrier = threading.Barrier(8)
+        def claim(_):
+            barrier.wait(timeout=5)
+            return receipts.ReceiptStore(self.root).begin_or_replay("req", "fork", "hash").kind
+        with ThreadPoolExecutor(8) as pool:
+            outcomes = list(pool.map(claim, range(8)))
+        self.assertEqual(outcomes.count("execute_new"), 1)
+        self.assertEqual(outcomes.count("in_progress_or_unknown"), 7)
+        self.assertTrue((self.root / "receipts" / ".receipts.flock").is_file())
+
+    def test_broken_receipts_are_never_overwritten_or_unlinked(self):
+        store = self.store
+        data = store.begin_or_replay("x", "steer", "hash").receipt
+        path = store.receipt_path("x")
+        for raw in ("{", "{}", "[]", '{"schemaVersion":1}', json.dumps(dict(data, requestId="y")),
+                    json.dumps(dict(data, schemaVersion=True)), json.dumps(dict(data, phase="completed")),
+                    json.dumps(dict(data, state="completed", phase="completed", completedAt=common.now_iso(),
+                                    response={}, exitCode=False))):
+            path.write_text(raw)
+            self.assertEqual(store.get_receipt("x")[0], "corrupt")
+            self.assertEqual(store.begin_or_replay("x", "steer", "hash").kind, "corrupt_receipt")
+            with self.assertRaises(receipts.ReceiptError):
+                store.mark_dispatched("x", job_id="j")
+            with self.assertRaises(receipts.ReceiptError):
+                store.complete_receipt("x", exit_code=1, response={})
+            self.assertFalse(store.abort_pre_spawn("x"))
+            self.assertEqual(path.read_text(), raw)
+        path.unlink()
+        path.mkdir()
+        self.assertEqual(store.get_receipt("x")[0], "io_error")
+        self.assertEqual(store.begin_or_replay("x", "steer", "hash").kind, "corrupt_receipt")
+        self.assertTrue(path.is_dir())
+
+    def test_gate_b4_completed_identity_must_match(self):
+        self.store.begin_or_replay("id", "start", "hash")
+        self.store.mark_dispatched("id", job_id="gate")
+        saved = self.store.complete_receipt("id", exit_code=0, response={"jobId": "gate"})
+        for wrong in (None, "other"):
+            common.atomic_write_json(self.store.receipt_path("id"), dict(saved, jobId=wrong))
+            self.assertEqual(self.store.begin_or_replay("id", "start", "hash").kind, "corrupt_receipt")
+
+    def test_gate_b4_lock_held_recheck_creator_and_manifest(self):
+        for rid in ("creator", "active"):
+            self.store.begin_or_replay(rid, "start", "hash")
+            self.store.mark_dispatched(rid, job_id=rid)
+            saved = self.store.complete_receipt(rid, exit_code=0, response={"jobId": rid})
+        common.atomic_write_json(self.store.receipt_path("active"), dict(saved, creatorPid=99999999))
+        common.atomic_write_json(self.root / "active.json", dict(jobId="active", state="running"))
+        report = self.store.prune_expired_receipts(0, [])
+        self.assertCountEqual(report["preserved"], ["creator", "active"])
+
+    def test_prune_protects_active_and_corrupt_at_zero(self):
+        store = self.store
+        for rid in ("active", "expired", "bad"):
+            store.begin_or_replay(rid, "resume", "hash")
+        store.mark_dispatched("active", job_id="keep")
+        expired = store.complete_receipt("expired", exit_code=0, response={})
+        common.atomic_write_json(store.receipt_path("expired"), dict(expired, creatorPid=99999999))
+        store.receipt_path("bad").write_text("{}")
+        (store.directory / ".temp.json").write_text("{}")
+        now = common.now_utc() + timedelta(seconds=10)
+        self.assertFalse(store.prune_expired_receipts(60, [], now=now)["removed"])
+        for dry in (True, False):
+            report = store.prune_expired_receipts(0, ["keep"], dry_run=dry, now=now)
+            self.assertEqual(report["dryRun"], dry)
+            self.assertEqual(report["removed"], ["expired"])
+            self.assertEqual(report["preserved"], ["active"])
+            self.assertEqual(len(report["corrupt"]), 1)
+            self.assertEqual(report["errors"], [])
+            self.assertEqual(store.receipt_path("expired").exists(), dry)
+            self.assertTrue(store.receipt_path("active").exists())
+            self.assertTrue(store.receipt_path("bad").exists())
+
+
+class TestV2Helpers(unittest.TestCase):
+    def test_unix_validation_before_connect_or_spawn(self):
+        self.assertEqual(asb.validate_unix_app_server_url(" unix:///tmp/a.sock "), "unix:///tmp/a.sock")
+        for url in (None, "", " ", "stdio://", "unix://relative.sock", "unix://./a.sock",
+                    "unix://foo/bar.sock", "unix://", "unix:///", "unix:///tmp/dir/", "unix:///a\0b"):
+            with self.assertRaises(ValueError):
+                asb.validate_unix_app_server_url(url)
+        url = "unix://relative.sock"
+        with mock.patch.object(socket, "socket") as connect:
+            with self.assertRaises(ValueError):
+                asb.AppServerClient(listen_url=url)
+            probe = asb.probe_unix_turn_status(url, "t")
+            self.assertFalse(probe["ok"])
+            self.assertIn("absolute", probe["error"])
+            with self.assertRaises(ValueError):
+                asb.run_app_server_round(asb.AppServerRoundConfig(
+                    None, "test", Path("."), 1, ".", "go", listen_url=url,
+                ))
+            connect.assert_not_called()
+
+    def test_rpc_wire_types_and_unsupported_detection(self):
+        items = asb.build_inject_items_payload([{"role": "user", "text": " Q "},
+                                                 {"role": "assistant", "text": "A"}])
+        self.assertEqual(items, [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": " Q "}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "A"}]},
+        ])
+        for bad in ([], [None], [{"role": "system", "text": "x"}], [{"role": "user", "text": " "}]):
+            with self.assertRaises(ValueError):
+                asb.build_inject_items_payload(bad)
+        client = object.__new__(asb.AppServerClient)
+        client.request = mock.Mock(return_value={"turnId": "t"})
+        client.turn_steer("src", "t", [], client_user_message_id=" id ", _write_timeout=1.25)
+        client.request.assert_called_once_with("turn/steer", {
+            "threadId": "src", "expectedTurnId": "t", "input": [], "clientUserMessageId": "id",
+        }, timeout=30.0, _write_timeout=1.25)
+        for tid, payload in ((" ", items), ("src", []), ("src", ["bad"])):
+            with self.assertRaises(ValueError):
+                client.thread_inject_items(tid, payload)
+        for tid in (None, " ", " src "):
+            client.request.return_value = {"thread": {"id": tid}}
+            with self.assertRaises(asb.AppServerError):
+                client.thread_fork("src", exclude_turns=False)
+        self.assertFalse(client.request.call_args.args[1]["excludeTurns"])
+        for msg in ("unknown method", "method not found", "Unrecognized method",
+                    "unsupported method", "unknown method thread/inject_items"):
+            self.assertTrue(asb.is_confirmed_unknown_method_error(asb.AppServerRpcError(-32600, msg)))
+        for exc in (asb.AppServerTimeoutError("unknown method"), asb.AppServerTransportError(),
+                    asb.AppServerRpcError(-32600, "thread not found"),
+                    asb.AppServerRpcError(-32600, "active writer conflict"),
+                    asb.AppServerRpcError(-32600, "unknown variant 'admin', expected user or assistant"),
+                    asb.AppServerRpcError(-32602, "unknown variant")):
+            self.assertFalse(asb.is_confirmed_unknown_method_error(exc))
+
+    def test_telemetry_inclusive_counts_deltas_and_resets(self):
+        breakdown = dict(inputTokens=70, cachedInputTokens=25, outputTokens=20,
+                         reasoningOutputTokens=8, totalTokens=90, cacheWriteInputTokens=2)
+        usage = dict(modelContextWindow=120, last=breakdown, total=breakdown)
+        telemetry = asb.compute_context_telemetry
+        self.assertEqual(telemetry(usage, is_fresh_thread=True), {
+            "contextWindowFillPct": 75.0, "lastInputFillPct": 58.3, "roundTokenUsage": breakdown,
+        })
+        baseline = {k: v - 1 for k, v in breakdown.items()}
+        for base in (baseline, {"total": baseline}):
+            self.assertEqual(telemetry(usage, baseline_token_usage=base)["roundTokenUsage"],
+                             dict.fromkeys(breakdown, 1))
+        for base in (None, {}, {"total": None}, dict(baseline, totalTokens=99),
+                     dict(baseline, cachedInputTokens=False), dict(baseline, inputTokens=-1)):
+            self.assertIsNone(telemetry(usage, baseline_token_usage=base)["roundTokenUsage"])
+        self.assertIsNone(telemetry(usage, is_fork=True, baseline_token_usage=baseline)["roundTokenUsage"])
+        for bad in (True, -2, 0, 3.5, None):
+            result = telemetry(dict(usage, modelContextWindow=bad))
+            self.assertIsNone(result["contextWindowFillPct"])
+            self.assertIsNone(result["lastInputFillPct"])
+
+    def test_compaction_and_early_observation_scope(self):
+        n = asb.NotificationNormalizer(round_num=1, defer_until_bound=True)
+        self.addCleanup(n.close)
+        def event(method, item, turn="turn"):
+            n.handle_notification(method, {"threadId": "thread", "turnId": turn, "item": item})
+        compaction = {"type": "contextCompaction", "id": "c"}
+        message = {"type": "userMessage", "id": "u", "clientId": "id"}
+        event("item/started", compaction)
+        event("item/completed", dict(compaction, id="other"), "foreign")
+        event("item/started", message)
+        n.bind_turn("thread", "turn")
+        self.assertEqual(n.compaction_count, 0)
+        for _ in range(2):
+            event("item/completed", compaction)
+        self.assertEqual(n.compaction_count, 1)
+        n.handle_notification("turn/completed", {"threadId": "thread", "turn": {
+            "id": "turn", "status": "completed", "items": [compaction, message],
+        }})
+        self.assertEqual(n.compaction_count, 1)
+        for cid, rpc in (("id", "rpc_timeout"), ("late", "disconnected"), ("other", "acked")):
+            n.register_steer_attempt(cid)
+            n.record_steer_rpc_outcome(cid, rpc)
+        final = n.finalize_steer_receipts(turn_completed_cleanly=True,
+                                          thread_items=[dict(message, clientId="late")])
+        self.assertEqual([r["observationOutcome"] for r in final],
+                         ["delivered", "delivered", "not_observed"])
+        self.assertEqual(final[0]["observedItemId"], "u")
+        self.assertIsNotNone(final[0]["observedAt"])
+
+    def test_inconclusive_observations_and_lifecycle(self):
+        for clean in (True, False):
+            n = asb.NotificationNormalizer(round_num=1)
+            self.addCleanup(n.close)
+            n.bind_turn("thread", "turn")
+            n.register_steer_attempt("cid")
+            n.record_steer_rpc_outcome("cid", "acked")
+            if not clean:
+                n.reconcile_steers_from_thread_items([{"type": "userMessage", "clientId": "other"}])
+            result = n.finalize_steer_receipts(turn_completed_cleanly=clean)
+            self.assertEqual(result[0]["observationOutcome"], "unverifiable")
+        life = asb.TurnLifecycleCoordinator()
+        self.assertEqual(life.state, "idle")
+        life.begin_accepting()
+        self.assertTrue(life.begin_interrupting())
+        life.begin_accepting()
+        self.assertEqual(life.state, "interrupting")
+        life.begin_closing()
+        self.assertFalse(life.begin_interrupting())
+        life.mark_closed()
+        self.assertEqual(life.state, "closed")
+
+    def test_separate_control_admission_and_join(self):
+        with tempfile.TemporaryDirectory() as td, ThreadPoolExecutor(3) as pool:
+            sock = Path(td) / "control.sock"
+            release = threading.Event()
+            started = threading.Barrier(3)
+            def handler(req):
+                if req["cmd"] == "steer":
+                    started.wait(timeout=3)
+                    release.wait(timeout=30)
+                return {"ok": True}
+            server = asb.JobControlServer(sock, handler, max_concurrent_control=1)
+            server.start()
+            try:
+                steers = [pool.submit(asb.send_control_command, sock, {"cmd": "steer"}) for _ in range(2)]
+                started.wait(timeout=3)
+                before = time.monotonic()
+                busy = asb.send_control_command(sock, {"cmd": "steer"}, timeout=1)
+                self.assertEqual(busy["code"], "steer_busy")
+                for cmd in ("ping", "interrupt"):
+                    self.assertTrue(asb.send_control_command(sock, {"cmd": cmd}, timeout=1)["ok"])
+                self.assertLess(time.monotonic() - before, 2)
+                stopping = pool.submit(server.stop)
+                self.assertTrue(server._stop_event.wait(timeout=1))
+                self.assertFalse(stopping.done())
+            finally:
+                release.set()
+                server.stop()
+            self.assertTrue(all(f.result()["ok"] for f in steers))
+            stopping.result(timeout=1)
+            self.assertFalse(server._handlers)
+            self.assertFalse(sock.exists())
+
+    def test_partial_write_closes_socket_or_stdin(self):
+        for stdio in (True, False):
+            for failure in (OSError(errno.EPIPE, "broken"), 0, "timeout"):
+                client = object.__new__(asb.AppServerClient)
+                client._closing = client._closed = False
+                client._write_wake_r = client._eof_error = None
+                client._eof_event = threading.Event()
+                client._signal_wakeup = mock.Mock()
+                client._fail_all_pending = mock.Mock()
+                client._write_lock = threading.Lock()
+                transport = mock.Mock(closed=False)
+                transport.fileno.return_value = 12
+                client._sock = None if stdio else transport
+                client._proc = mock.Mock(stdin=transport) if stdio else None
+                write_target = os if stdio else transport
+                clock = [0, 0, 2 if failure == "timeout" else 0]
+                with mock.patch.object(time, "monotonic", side_effect=clock), \
+                     mock.patch.object(asb.select, "select", return_value=([], [12], [])), \
+                     mock.patch.object(write_target, "write" if stdio else "send", side_effect=[1, failure]):
+                    with self.assertRaises(asb.AppServerTimeoutError if failure == "timeout"
+                                           else asb.AppServerTransportError):
+                        client._send_raw({"x": 1}, deadline=1)
+                self.assertTrue(client.is_eof)
+                transport.close.assert_called_once()
+                if not stdio:
+                    transport.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+                with self.assertRaises(asb.AppServerTransportError):
+                    client._send_raw({"x": 2})
 
 
 class TestPureHelpers(unittest.TestCase):
@@ -2074,6 +2512,425 @@ class TestStdioAppServerIntegration(unittest.TestCase):
         env["ANTIGRAVITY_AGENT"] = "should-be-scrubbed"
         env["KEEP_ME_ENV"] = "kept-value"
         return env
+
+    def _v2_config(self, scenario, **kwargs):
+        return asb.AppServerRoundConfig(
+            str(self.mock_bin), "cdx-v2", self.job_dir / scenario, 1, str(self.root), "task",
+            env=self._make_env(scenario), turn_timeout=3, **kwargs,
+        )
+
+    def _v2_rpcs(self, start=0):
+        return [r for r in self._read_records()[start:] if r["kind"] == "rpc"]
+
+    def test_gate_c1_approval_never_opens_on_registration_failure(self):
+        scopes = []
+        original = asb.AppServerClient.set_approval_scope
+        def record(client, thread, turn):
+            if turn:
+                scopes.append((thread, turn))
+            return original(client, thread, turn)
+        with mock.patch.object(asb.AppServerClient, "set_approval_scope", record):
+            result = asb.run_app_server_round(
+                self._v2_config("interrupt_me"), on_turn_started=mock.Mock(side_effect=OSError("fenced")))
+        self.assertEqual(result.turn_status, "failed")
+        self.assertIn("turn/interrupt", [r["method"] for r in self._v2_rpcs()])
+        self.assertFalse(scopes)
+
+    def test_gate_c2_reconciliation_reads_current_turn_before_close(self):
+        paths, responses = [], []
+        caller = threading.current_thread()
+
+        def steer(*_):
+            if threading.current_thread() is caller and not responses:
+                responses.append(asb.send_control_command(paths[0], {
+                    "cmd": "steer", "message": "more", "clientId": "cid",
+                }))
+
+        items = [dict(type="userMessage", id="current", clientId="cid")]
+        thread = dict(id="thr_mock_001", turns=[
+            dict(id="other", items=[dict(items[0], id="wrong")]),
+            dict(id="turn_mock_001", items=items),
+        ])
+        with mock.patch.object(asb.AppServerClient, "thread_read", return_value={"thread": thread}) as read:
+            result = asb.run_app_server_round(self._v2_config("delivery_legacy"),
+                on_control_socket_ready=lambda path, _: paths.append(path),
+                on_progress=steer)
+        self.assertTrue(responses[0]["ok"])
+        read.assert_called_once()
+        self.assertEqual(result.steer_receipts[0]["observedItemId"], "current")
+        self.assertEqual(result.steer_receipts[0]["observationOutcome"], "delivered")
+
+    def test_r2_stalled_drain_without_thread_read_is_unverifiable(self):
+        client = mock.Mock(_reader_drained=threading.Event(), _eof_event=threading.Event(), _eof_error=None)
+        self.assertIs(asb.AppServerClient.drain_notifications(client, 0), False)
+        client._eof_event.set()
+        self.assertIs(asb.AppServerClient.drain_notifications(client, 0), True)
+
+        paths = []
+        def steer(_turn):
+            reply = asb.send_control_command(paths[0], {"cmd": "steer", "message": "more", "clientId": "cid"})
+            self.assertTrue(reply["ok"])
+
+        original = asb.NotificationNormalizer._observe_item
+        def defer_echo(normalizer, key, item, **kwargs):
+            if item.get("clientId") == "cid":
+                item = dict(item, clientId="other")
+            original(normalizer, key, item, **kwargs)
+
+        with mock.patch.object(asb.NotificationNormalizer, "_observe_item", defer_echo), \
+                mock.patch.object(asb.AppServerClient, "drain_notifications", return_value=False) as drain, \
+                mock.patch.object(asb.AppServerClient, "thread_read", side_effect=asb.AppServerError("timeout")):
+            result = asb.run_app_server_round(self._v2_config("delivery_ordered"),
+                on_control_socket_ready=lambda path, _: paths.append(path), on_turn_ready=steer)
+        self.assertEqual(drain.call_count, 2)
+        receipt, = result.steer_receipts
+        self.assertEqual((receipt["rpcOutcome"], receipt["observationOutcome"]), ("acked", "unverifiable"))
+
+    def test_p0_steer_partial_read_and_abnormal_eof_cannot_prove_absence(self):
+        client = mock.Mock(_reader_drained=threading.Event(), _eof_event=threading.Event(), _eof_error=None)
+        client._signal_read_wakeup.side_effect = lambda: asb.AppServerClient._mark_transport_broken(
+            client, OSError("writer failed"))
+        self.assertFalse(asb.AppServerClient.drain_notifications(client, 0))
+        self.assertFalse(asb.AppServerClient.drain_notifications(client, 0))
+        client._eof_error = None
+        client._closed = client._closing = False
+        client._iter_raw_lines.side_effect = OSError("reader failed")
+        asb.AppServerClient._reader_loop(client)
+        self.assertFalse(asb.AppServerClient.drain_notifications(client, 0))
+
+        for status, echoed, expected in (("inProgress", "other", "unverifiable"),
+                                         (None, "other", "unverifiable"),
+                                         ("inProgress", "cid", "delivered"),
+                                         ("completed", "other", "not_observed")):
+            paths = []
+            def steer(_turn):
+                reply = asb.send_control_command(paths[0], {"cmd": "steer", "message": "more", "clientId": "cid"})
+                self.assertTrue(reply["ok"])
+
+            item = dict(type="userMessage", id="current", clientId=echoed)
+            turn = dict(id="turn_mock_001", status=status, items=[item])
+            read = {"thread": dict(id="thr_mock_001", turns=[turn])}
+            with self.subTest(status=status, echoed=echoed), \
+                    mock.patch.object(asb.AppServerClient, "thread_read", return_value=read), \
+                    mock.patch.object(asb.AppServerClient, "drain_notifications", return_value=status is None):
+                result = asb.run_app_server_round(self._v2_config("delivery_legacy"),
+                    on_control_socket_ready=lambda path, _: paths.append(path), on_turn_ready=steer)
+                receipt, = result.steer_receipts
+                self.assertEqual((receipt["rpcOutcome"], receipt["observationOutcome"]), ("acked", expected))
+
+    def test_p0_fork_rejects_conflict_from_either_rpc_before_submit(self):
+        original = asb.AppServerClient.thread_read
+        def empty_child(client, tid, **kwargs):
+            if tid == "source":
+                return original(client, tid, **kwargs)
+            return {"thread": {"id": tid, "turns": []}}
+
+        for scenario, read in (("fork_ok", empty_child), ("fork_read", original)):
+            cfg = self._v2_config(scenario, session_op="fork", fork_source_thread_id="source",
+                                  fork_last_turn_id="a")
+            with self.subTest(scenario=scenario), \
+                    mock.patch.object(asb.AppServerClient, "thread_read", autospec=True, side_effect=read) as calls:
+                result = asb.run_app_server_round(cfg)
+                self.assertIn("prefix", result.error_message)
+                self.assertEqual(calls.call_count, 1 if scenario == "fork_ok" else 2)
+                self.assertNotIn("turn/start", [r["method"] for r in self._v2_rpcs()])
+
+    def test_r2_fork_rejects_extra_turn_after_explicit_boundary(self):
+        cfg = self._v2_config("fork_ok", session_op="fork", fork_source_thread_id="source",
+                              fork_last_turn_id="a")
+        result = asb.run_app_server_round(cfg)
+        self.assertFalse(result.ok)
+        self.assertNotIn("turn/start", [r["method"] for r in self._v2_rpcs()])
+        self.assertIn("prefix", result.error_message)
+
+    def test_gate_c3_truncated_child_history_is_unknown(self):
+        cfg = self._v2_config("fork_partial", session_op="fork", fork_source_thread_id="source")
+        result = asb.run_app_server_round(cfg)
+        self.assertTrue(result.ok, result.error_message)
+        self.assertIsNone(result.pre_submit_turn_ids)
+        self.assertEqual([r["params"]["threadId"] for r in self._v2_rpcs()
+                          if r["method"] == "thread/read"], ["source", "child"])
+
+    def test_gate_c4_invalid_variant_is_never_method_rejection(self):
+        for message in ("invalid request: unknown variant output_text, expected input_text",
+                        "unknown variant thread/inject_items", "parameter error: unknown method"):
+            self.assertFalse(asb.is_confirmed_unknown_method_error(asb.AppServerRpcError(-32600, message)))
+
+    def test_v2_steer_wire_outcomes_and_shutdown_order(self):
+        cases = [
+            ("ordered", "acked", "delivered"),
+            ("item_first", "acked", "delivered"),
+            ("turn_first", "acked", "delivered"),
+            ("legacy", "acked", "unverifiable"),
+            ("timeout", "rpc_timeout", "unverifiable"),
+            ("disconnect", "disconnected", "unverifiable"),
+            ("rejected", "rejected", "not_observed"),
+        ]
+        for case, rpc, observation in cases:
+            with self.subTest(case=case):
+                cfg = self._v2_config("delivery_" + case, rpc_timeout=1)
+                replies, paths, order = [], [], []
+                start = len(self._read_records())
+                original_handler = asb.JobControlServer._handle_connection
+                original_stop = asb.JobControlServer.stop
+                original_close = asb.AppServerClient.close
+                original_normalizer_close = asb.NotificationNormalizer.close
+                stopping = threading.Event()
+
+                def handler(server, conn):
+                    original_handler(server, conn)
+                    if stopping.wait(timeout=3):
+                        order.append("handler")
+
+                def stop(server):
+                    order.append("stop")
+                    stopping.set()
+                    original_stop(server)
+                    order.append("joined")
+
+                def close(client, **kwargs):
+                    order.append("client")
+                    return original_close(client, **kwargs)
+
+                def close_normalizer(normalizer):
+                    order.append("normalizer")
+                    original_normalizer_close(normalizer)
+
+                def steer(_turn):
+                    key = "clientUserMessageId" if case == "ordered" else "clientId"
+                    replies.append(asb.send_control_command(
+                        paths[0], {"cmd": "steer", "message": "more", key: " cid "},
+                    ))
+
+                with mock.patch.object(asb.JobControlServer, "_handle_connection", handler), \
+                     mock.patch.object(asb.JobControlServer, "stop", stop), \
+                     mock.patch.object(asb.AppServerClient, "close", close), \
+                     mock.patch.object(asb.NotificationNormalizer, "close", close_normalizer):
+                    result = asb.run_app_server_round(
+                        cfg, on_control_socket_ready=lambda sp, stat: paths.append(sp),
+                        on_turn_ready=steer,
+                    )
+                self.assertEqual(order, ["stop", "handler", "joined", "normalizer", "client"])
+                self.assertEqual(len(replies), 1, result.error_message)
+                reply = replies[0]
+                self.assertEqual(reply["ok"], rpc == "acked")
+                self.assertEqual(reply["rpcOutcome"], rpc)
+                self.assertEqual(reply["clientId"], "cid")
+                self.assertIn("observationOutcome", reply)
+                if case in ("item_first", "turn_first"):
+                    self.assertEqual(reply["observationOutcome"], "delivered")
+                self.assertEqual(result.steer_count, int(rpc == "acked"))
+                self.assertEqual(len(result.steer_receipts), 1)
+                receipt = result.steer_receipts[0]
+                self.assertEqual((receipt["rpcOutcome"], receipt["observationOutcome"]), (rpc, observation))
+                self.assertEqual(receipt["clientId"], "cid")
+                wire = next(r for r in self._v2_rpcs(start) if r["method"] == "turn/steer")
+                self.assertEqual(wire["params"]["clientUserMessageId"], "cid")
+                events = [json.loads(line) for line in (cfg.job_dir / "stream.jsonl").read_text().splitlines()]
+                self.assertTrue(any(e["type"] == "steer" for e in events))
+                delivery = [e for e in events if e["type"] == "steer.delivery"]
+                self.assertEqual(delivery[-1]["observationOutcome"], observation)
+                self.assertEqual(delivery[-1]["rpcOutcome"], rpc)
+                if observation == "delivered":
+                    self.assertEqual(delivery[-1]["itemId"], "user1")
+
+    def test_v2_two_inflight_steers_do_not_block_live_interrupt(self):
+        cfg = self._v2_config("delivery_busy", steer_write_timeout=1.5)
+        paths, writes = [], []
+        ready, saturated = threading.Event(), threading.Event()
+        original = asb.AppServerClient.turn_steer
+
+        def steer(client, *args, **kwargs):
+            writes.append(kwargs["_write_timeout"])
+            return original(client, *args, **kwargs)
+
+        with mock.patch.object(asb.AppServerClient, "turn_steer", steer), ThreadPoolExecutor(3) as pool:
+            running = pool.submit(
+                asb.run_app_server_round, cfg,
+                on_control_socket_ready=lambda sp, _: paths.append(sp),
+                on_turn_started=lambda _: ready.set(),
+                on_progress=lambda _, phase, usage: saturated.set() if usage else None,
+            )
+            self.assertTrue(ready.wait(timeout=3))
+            req = {"cmd": "steer", "message": "go"}
+            pending = [pool.submit(asb.send_control_command, paths[0], req) for _ in range(2)]
+            self.assertTrue(saturated.wait(timeout=2))
+            start = time.monotonic()
+            self.assertEqual(asb.send_control_command(paths[0], req)["code"], "steer_busy")
+            self.assertTrue(asb.send_control_command(paths[0], {"cmd": "ping"})["ok"])
+            interrupted = asb.send_control_command(paths[0], {"cmd": "interrupt", "requireTerminal": True})
+            self.assertLess(time.monotonic() - start, 2)
+            self.assertTrue(interrupted["terminal"])
+            self.assertEqual(writes, [1.5, 1.5])
+            self.assertEqual(len({f.result()["clientId"] for f in pending}), 2)
+            result = running.result(timeout=5)
+            self.assertEqual(result.turn_status, "interrupted")
+            self.assertEqual(result.steer_count, 2)
+            self.assertEqual([r["observationOutcome"] for r in result.steer_receipts],
+                             ["unverifiable", "unverifiable"])
+
+    def test_v2_registration_failure_before_handshake(self):
+        for alias in ("on_control_socket_started", "on_control_socket_ready"):
+            cfg = self._v2_config(alias)
+            callback = mock.Mock(side_effect=RuntimeError("registration unavailable"))
+            result = asb.run_app_server_round(cfg, **{alias: callback})
+            callback.assert_called_once()
+            self.assertEqual(result.turn_status, "failed")
+            self.assertTrue(result.turn_confirmed_terminal)
+            self.assertIn("registration unavailable", result.error_message)
+            self.assertFalse(result.control_socket_path.exists())
+        self.assertFalse(self._v2_rpcs())
+
+    def test_v2_turn_registration_revoke_and_interrupt(self):
+        for scenario, terminal in (("interrupt_me", True), ("interrupt_hangs", False)):
+            start = len(self._read_records())
+            cfg = self._v2_config(scenario, rpc_timeout=0.5)
+            scopes = []
+            original = asb.AppServerClient.turn_interrupt
+            def interrupt(client, *args, **kwargs):
+                scopes.append(client.get_approval_scope())
+                return original(client, *args, **kwargs)
+            with mock.patch.object(asb.AppServerClient, "turn_interrupt", interrupt):
+                result = asb.run_app_server_round(
+                    cfg, on_turn_started=mock.Mock(side_effect=OSError("manifest failed")),
+                )
+            self.assertEqual(scopes, [(None, None)])
+            self.assertEqual(self._v2_rpcs(start)[-1]["method"], "turn/interrupt")
+            self.assertEqual(result.turn_status, "failed")
+            self.assertIn("manifest failed", result.error_message)
+            self.assertIn("interrupt", result.error_message.lower())
+            self.assertEqual(result.turn_confirmed_terminal, terminal)
+            self.assertFalse(result.result_written)
+
+    def test_v2_interrupt_fences_subsequent_steer(self):
+        cfg = self._v2_config("interrupt_hangs", rpc_timeout=1, run_id="test")
+        cfg.turn_timeout = 0.15
+        replies, paths = [], []
+        def on_turn(_):
+            for cmd in ("interrupt", "steer"):
+                replies.append(asb.send_control_command(paths[0], {
+                    "cmd": cmd, "runId": "test", "waitTimeout": 0, "message": "hello",
+                }))
+        asb.run_app_server_round(cfg, on_control_socket_started=lambda sp, _: paths.append(sp),
+                                 on_turn_ready=on_turn)
+        self.assertTrue(replies[0]["ok"])
+        self.assertEqual(replies[1]["code"], "turn_interrupting")
+        self.assertNotIn("turn/steer", [r["method"] for r in self._v2_rpcs()])
+
+    def test_v2_progress_failure_preserves_context_and_compaction(self):
+        baseline = dict(inputTokens=10, cachedInputTokens=0, outputTokens=2,
+                        reasoningOutputTokens=0, totalTokens=12)
+        cfg = self._v2_config("compaction", session_op="resume", thread_id="src",
+                              baseline_token_usage=baseline)
+        progress = mock.Mock(side_effect=OSError("UI unavailable"))
+        result = asb.run_app_server_round(cfg, on_progress=progress)
+        self.assertTrue(progress.called)
+        self.assertTrue(result.ok, result.error_message)
+        self.assertEqual(result.compaction_count, 1)
+        self.assertEqual(result.context_window_fill_pct, round(1500 / 200000 * 100, 1))
+        self.assertEqual(result.last_input_fill_pct, 0.6)
+        self.assertEqual(result.round_token_usage["totalTokens"], 2988)
+
+    def test_v2_inject_success_fallback_and_uncertainty(self):
+        items = asb.build_inject_items_payload([{"role": "user", "text": "background"}])
+        for case in ("ok", "unknown", "variant", "missing_fallback", "invalid", "timeout", "disconnect"):
+            with self.subTest(case=case):
+                start = len(self._read_records())
+                cfg = self._v2_config(
+                    "inject_" + case, session_op="handoff_inject", rpc_timeout=0.6,
+                    handoff_inject_items=items,
+                    handoff_inline_fallback_text=None if case == "missing_fallback" else "context",
+                )
+                result = asb.run_app_server_round(cfg)
+                rpcs = self._v2_rpcs(start)[2:]
+                fallback = case == "unknown"
+                submitted = fallback or case == "ok"
+                self.assertEqual([r["method"] for r in rpcs],
+                                 ["thread/start", "thread/inject_items"] + (["turn/start"] if submitted else []))
+                self.assertEqual(rpcs[1]["params"], {"threadId": "thr_mock_001", "items": items})
+                self.assertEqual(result.inject_uncertain, case in ("timeout", "disconnect"))
+                self.assertEqual(result.inject_fallback_used, fallback)
+                self.assertTrue(result.turn_confirmed_terminal)
+                self.assertEqual(result.turn_status, "completed" if submitted else "failed")
+                if submitted:
+                    self.assertEqual(rpcs[2]["params"]["input"][0]["text"],
+                                     "context\n\ntask" if fallback else "task")
+                stream = (cfg.job_dir / "stream.jsonl").read_text()
+                self.assertEqual("handoff.inject_fallback" in stream, fallback)
+
+    def test_v2_new_session_validation_before_spawn(self):
+        for fields in (dict(session_op="fork", fork_source_thread_id=" "),
+                       dict(session_op="handoff_inject", handoff_inject_items=[]),
+                       dict(session_op="handoff_inject", handoff_inject_items=[1]),
+                       dict(session_op="resume"), dict(session_op="unknown")):
+            with self.assertRaises(ValueError):
+                asb.run_app_server_round(self._v2_config("invalid", **fields))
+        self.assertFalse(self._read_records())
+
+    def test_v2_fork_rejects_wrong_source_active_or_reused_thread(self):
+        for scenario, requested in (("fork_ok", "active"), ("fork_ok", "missing"),
+                                    ("fork_active_only", None), ("fork_wrong", None),
+                                    ("fork_malformed", None), ("fork_same", "a")):
+            start = len(self._read_records())
+            cfg = self._v2_config(scenario, session_op="fork", fork_source_thread_id="source",
+                                  fork_last_turn_id=requested)
+            result = asb.run_app_server_round(cfg)
+            self.assertEqual(result.turn_status, "failed")
+            self.assertTrue(result.turn_confirmed_terminal)
+            self.assertEqual([r["method"] for r in self._v2_rpcs(start)[2:]],
+                             ["thread/read"] + (["thread/fork"] if scenario == "fork_same" else []))
+
+    def test_v2_fork_freezes_history_before_submit_and_preserves_unknown(self):
+        for scenario in ("fork_ok", "fork_read", "fork_empty", "fork_missing"):
+            with self.subTest(scenario=scenario):
+                start = len(self._read_records())
+                cfg = self._v2_config(
+                    scenario, session_op="fork", fork_source_thread_id="source",
+                    effort="high", model="m", service_tier="priority", output_schema=self.schema,
+                    disabled_plugin_ids=["off"], config_overrides={"key": True},
+                    developer_instructions="rule", ephemeral=True,
+                )
+                captured = []
+                def submit(tid, ids, send):
+                    captured.append((tid, ids, [r["method"] for r in self._v2_rpcs(start)]))
+                    send()
+                result = asb.run_app_server_round(cfg, send_turn_start_under_lock=submit)
+                self.assertTrue(result.ok, result.error_message)
+                self.assertEqual(result.forked_from_thread_id, "source")
+                self.assertEqual(result.forked_last_turn_id, "b")
+                self.assertIsNone(result.round_token_usage)
+                known = scenario in ("fork_ok", "fork_read")
+                self.assertEqual(result.pre_submit_turn_ids, ["a", "b"] if known else None)
+                expected = ["thread/read", "thread/fork", "thread/read"]
+                self.assertEqual(captured, [("child", ("a", "b") if known else None,
+                                             ["initialize", "initialized"] + expected)])
+                rpcs = self._v2_rpcs(start)[2:]
+                self.assertEqual([r["method"] for r in rpcs], expected + ["turn/start"])
+                self.assertEqual(rpcs[0]["params"], {"threadId": "source", "includeTurns": True})
+                fork = rpcs[1]["params"]
+                self.assertEqual(fork["lastTurnId"], "b")
+                self.assertEqual(fork["developerInstructions"], "rule")
+                self.assertEqual(fork["config"], {"key": True})
+                self.assertFalse(fork["ephemeral"])
+                turn = rpcs[-1]["params"]
+                self.assertEqual(turn["threadId"], "child")
+                self.assertEqual(turn["sandboxPolicy"], {"type": "dangerFullAccess"})
+                self.assertEqual(turn["disabledPluginIds"], ["off"])
+                self.assertEqual(turn["outputSchema"], self.schema)
+                self.assertEqual(turn["effort"], "high")
+                self.assertEqual(turn["serviceTier"], "priority")
+                if not known:
+                    with mock.patch.object(asb, "AppServerClient") as factory:
+                        factory.return_value.thread_read.return_value = {"thread": {
+                            "id": "child", "status": {"type": "idle"},
+                            "turns": [{"id": "a", "status": "completed", "items": []}],
+                        }}
+                        probe = asb.probe_unix_turn_status(
+                            "unix:///tmp/test.sock", "child", submit_uncertain=True,
+                            pre_submit_turn_ids=result.pre_submit_turn_ids,
+                        )
+                    self.assertFalse(probe["terminal"])
+                    self.assertEqual(probe["reason"], "in_flight_submit_baseline_unknown")
 
     def test_happy_round_start_schema_plugins_images_and_stream(self) -> None:
         img_path = self.root / "shot.png"
@@ -4611,6 +5468,33 @@ class TestManagedGitWorktree(unittest.TestCase):
         with self.assertRaises(asb.WorktreeError):
             asb.create_managed_worktree(non_git, self.delegations_dir, "cdx-wt-fail")
 
+    def test_targeted_force_remove_preserves_missing_sibling_on_fallback(self):
+        sibling = asb.create_managed_worktree(self.repo, self.delegations_dir, "sibling")
+        sibling.rename(self.root / "moved")
+        real_run = subprocess.run
+        for permanent in (False, True):
+            job = "stuck" if permanent else "target"
+            target = asb.create_managed_worktree(self.repo, self.delegations_dir, job)
+            calls = []
+            def fail_remove(cmd, *args, **kwargs):
+                calls.append(cmd)
+                if "worktree" in cmd and "remove" in cmd and (permanent or target.exists()):
+                    return subprocess.CompletedProcess(cmd, 128, "", "simulated failure")
+                return real_run(cmd, *args, **kwargs)
+            with mock.patch.object(subprocess, "run", side_effect=fail_remove), \
+                 mock.patch.object(asb, "prune_repo_worktrees") as prune:
+                result = asb.remove_managed_worktree(
+                    self.repo, self.delegations_dir, job, target, force=True, prune_repo=False,
+                )
+            prune.assert_not_called()
+            self.assertEqual(result, (False, "worktree_still_registered") if permanent else (True, "removed"))
+            self.assertFalse(any("prune" in cmd for cmd in calls))
+            self.assertTrue(any(cmd[-2:] == ["unlock", str(target)] for cmd in calls))
+            registered, err = asb._list_registered_worktrees(self.repo.resolve(), timeout=10)
+            self.assertIsNone(err)
+            self.assertIn(sibling, registered)
+            self.assertEqual(target in registered, permanent)
+
     def test_force_remove_falls_back_to_rmtree_and_prune_on_git_remove_failure(self) -> None:
         wt_path = asb.create_managed_worktree(
             self.repo, self.delegations_dir, "cdx-force-fallback"
@@ -4645,7 +5529,7 @@ class TestManagedGitWorktree(unittest.TestCase):
             # force=True falls back to bounded rmtree + git worktree prune cleanly
             with mock.patch.object(subprocess, "run", side_effect=_fail_wt_remove):
                 ok_f, reason_f = asb.remove_managed_worktree(
-                    self.repo, self.delegations_dir, "cdx-force-fallback", wt_path, force=True
+                    self.repo, self.delegations_dir, "cdx-force-fallback", wt_path, force=True, prune_repo=True
                 )
             self.assertTrue(ok_f, reason_f)
             self.assertEqual(reason_f, "removed")
@@ -4852,7 +5736,7 @@ class TestManagedGitWorktree(unittest.TestCase):
         try:
             with mock.patch.object(subprocess, "run", side_effect=_fail_wt_remove):
                 ok, reason = asb.remove_managed_worktree(
-                    self.repo, self.delegations_dir, "cdx-p02-perms", wt_path, force=True
+                    self.repo, self.delegations_dir, "cdx-p02-perms", wt_path, force=True, prune_repo=True
                 )
             self.assertTrue(ok, reason)
             self.assertEqual(reason, "removed")
