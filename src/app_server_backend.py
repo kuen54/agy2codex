@@ -1378,9 +1378,10 @@ class AppServerClient:
         """Wake the reader and wait until it finishes all currently readable lines."""
         self._reader_drained.clear()
         if self._eof_event.is_set():
-            return True
+            return self._eof_error is None
         self._signal_read_wakeup()
-        return self._reader_drained.wait(timeout) or self._eof_event.is_set()
+        drained = self._reader_drained.wait(timeout) or self._eof_event.is_set()
+        return drained and self._eof_error is None
 
     def _iter_raw_lines(self) -> Any:
         buf = bytearray()
@@ -1389,26 +1390,15 @@ class AppServerClient:
             if self._proc is not None:
                 stdout = self._proc.stdout
                 if stdout is None or stdout.closed:
-                    break
-                try:
-                    rfd = stdout.fileno()
-                except (ValueError, OSError):
-                    break
+                    raise AppServerTransportError("App-server stdout closed before EOF")
+                rfd = stdout.fileno()
             elif self._sock is not None:
-                try:
-                    rfd = self._sock.fileno()
-                except (ValueError, OSError):
-                    break
-                if rfd < 0:
-                    break
+                rfd = self._sock.fileno()
             else:
-                break
+                raise AppServerTransportError("Missing app-server reader transport")
 
             rlist_in = [rfd] + ([wake_r] if wake_r is not None else [])
-            try:
-                rlist, _, _ = select.select(rlist_in, [], [], 0.25)
-            except (ValueError, OSError):
-                break
+            rlist, _, _ = select.select(rlist_in, [], [], 0.25)
 
             if self._stop_event.is_set():
                 break
@@ -5045,12 +5035,25 @@ def _resolve_fork_turn(thread: Any, source: str, requested: Optional[str]) -> st
     return completed[-1]
 
 
+def _check_fork_ids(ids: Optional[List[str]], source_prefix: List[str]) -> Optional[List[str]]:
+    if ids == source_prefix:
+        return ids
+    # A truncated tail cannot certify the baseline. A conflicting history
+    # must never reach turn/start, even if the other RPC omits its turns.
+    if ids and source_prefix[-len(ids):] != ids:
+        raise AppServerError("Fork history differs from the requested source prefix")
+    return None
+
+
 def _pre_submit_ids(
     client: AppServerClient, tid: str, thread: Any, op: str, is_unix: bool, timeout: float,
+    source_prefix: Optional[List[str]] = None,
 ) -> Optional[List[str]]:
     ids = _extract_valid_turn_ids(thread)
     if op not in ("resume", "fork"):
         return ids or []
+    if source_prefix is not None:
+        _check_fork_ids(ids, source_prefix)
     if op == "fork" or (is_unix and ids is None):
         ids = None
         try:
@@ -5060,6 +5063,8 @@ def _pre_submit_ids(
                 ids = _extract_valid_turn_ids(obj)
         except (AppServerError, OSError, ValueError):
             pass
+    if source_prefix is not None:
+        return _check_fork_ids(ids, source_prefix)
     # An empty history cannot be trusted after forking a known completed turn.
     return None if op == "fork" and not ids else ids
 
@@ -5736,16 +5741,8 @@ def run_app_server_round(
             else:
                 thread_obj = thread_resp.get("thread") if isinstance(thread_resp, dict) else None
                 pre_submit_turn_ids = _pre_submit_ids(
-                    client, tid, thread_obj, op, is_unix, config.rpc_timeout,
+                    client, tid, thread_obj, op, is_unix, config.rpc_timeout, source_prefix,
                 )
-
-                if (source_prefix is not None and pre_submit_turn_ids is not None
-                        and pre_submit_turn_ids != source_prefix):
-                    # A truncated tail cannot certify the baseline. A history
-                    # outside the selected boundary must never reach turn/start.
-                    if source_prefix[-len(pre_submit_turn_ids):] != pre_submit_turn_ids:
-                        raise AppServerError("Fork history differs from the requested source prefix")
-                    pre_submit_turn_ids = None
 
                 with state_lock:
                     active_thread_id = tid
@@ -6132,6 +6129,7 @@ def run_app_server_round(
                               and r["observationOutcome"] != "delivered"
                               for r in normalizer.get_steer_receipts())
                 if pending and active_thread_id and active_turn_id:
+                    partial_turn = False
                     try:
                         read = client.thread_read(active_thread_id, include_turns=True,
                                                   timeout=min(2.0, config.rpc_timeout))
@@ -6140,11 +6138,15 @@ def run_app_server_round(
                             for turn in thread.get("turns") or []:
                                 if (isinstance(turn, dict) and turn.get("id") == active_turn_id
                                         and isinstance(turn.get("items"), list)):
-                                    items = turn["items"]
+                                    if turn.get("status") in ("completed", "failed", "interrupted", "cancelled"):
+                                        items = turn["items"]
+                                    else:
+                                        partial_turn = True
+                                        normalizer.reconcile_steers_from_thread_items(turn["items"])
                                     break
                     except (AppServerError, OSError, ValueError, TypeError):
                         pass
-                    drained = client.drain_notifications()
+                    drained = client.drain_notifications() and not partial_turn
             receipts = normalizer.finalize_steer_receipts(
                 turn_completed_cleanly=turn_status == "completed" and turn_confirmed_terminal,
                 thread_items=items, notifications_drained=drained,

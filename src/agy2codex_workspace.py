@@ -686,9 +686,8 @@ def group_identity(pgid: int, expected: Optional[str], started_at: Optional[str]
             return LIVENESS_DEAD
     except (TypeError, ValueError):
         return LIVENESS_UNKNOWN
-    if not can_signal or leader or not lower or _pid_present(pgid) is not False:
-        return LIVENESS_UNKNOWN
-    return LIVENESS_ALIVE
+    # Member ages can disprove ownership, but cannot identify a missing leader.
+    return LIVENESS_UNKNOWN
 
 
 def process_group_live(m: Mapping[str, Any], *, child_only: bool = False) -> bool:
@@ -731,24 +730,36 @@ def _manifest_blocker(
     if not paths:
         return "invalid_manifest"
     root = Path(canonical)
-    target = paths.get("checkoutRealpath")
-    if (manifest.get("managedWorktree") is True and directory is not None
-            and target and target != paths.get("repoRoot") and paths.get("workDir") == target
-            and target.name == manifest.get("jobId") and target.parent == directory.resolve() / "worktrees"
-            and canonicalize_checkout_path(manifest["checkoutRealpath"]) == str(target)):
-        # Verify the primary and linked worktree from Git, not the managed flag alone.
-        try:
-            listing = subprocess.run(
-                ["git", "-C", str(target), "worktree", "list", "--porcelain", "-z"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10, check=False,
-            )
-            registered = [Path(row[9:]).resolve() for row in listing.stdout.split("\0")
-                          if row.startswith("worktree ")]
-            if (not listing.returncode and registered and registered[0] == paths.get("repoRoot")
-                    and target in registered):
+    work = paths.get("workDir")
+    if work and not work.exists():
+        for parent in (paths.get("checkoutRealpath"), paths.get("repoRoot")):
+            if parent in work.parents:
+                paths["workDir"] = parent
+                break
+    target = paths.get("checkoutRealpath") or paths.get("workDir")
+    source = paths.get("repoRoot")
+    if (source and target and target != source
+            and (manifest.get("isWorktree") is True or manifest.get("managedWorktree") is True)):
+        # A linked worktree records its source separately from the occupied checkout.
+        if not target.exists():
+            cleaned = manifest.get("worktreeCleanedAt")
+            if ((isinstance(cleaned, str) and cleaned.strip())
+                    or (manifest.get("state") in ("done", "failed", "cancelled", "blocked", "need_parent_input")
+                        and directory is not None and target.name == manifest.get("jobId")
+                        and target.parent == directory.resolve() / "worktrees")):
                 del paths["repoRoot"]
-        except (OSError, subprocess.SubprocessError, UnicodeError):
-            pass
+        else:
+            try:
+                listing = subprocess.run(
+                    ["git", "-C", str(target), "worktree", "list", "--porcelain", "-z"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10, check=False,
+                )
+                registered = [Path(row[9:]).resolve() for row in listing.stdout.split("\0")
+                              if row.startswith("worktree ")]
+                if not listing.returncode and registered and registered[0] == source and target in registered:
+                    del paths["repoRoot"]
+            except (OSError, subprocess.SubprocessError, UnicodeError):
+                pass
     if not any(path == root or root in path.parents for path in paths.values()):
         return None
     if len(set(paths.values())) > 1:

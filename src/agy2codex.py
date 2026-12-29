@@ -1567,17 +1567,29 @@ def _holder_checker(root: Path) -> Callable[[Any], str]:
                                   holder.supervisor_pid, holder.child_pid)) else "unknown"
         if isinstance(holder, ReaderHolder):
             data = read_json_typed(manifest_path_for(root, holder.job_id))
+            has_identity = bool(holder.pid and (holder.pid_start_time or "").strip())
             if data.status == "missing":
+                extra = getattr(holder, "extra", None) or {}
+                for key in ("remoteEndpoint", "remote_endpoint", "appServerUrl", "app_server_url"):
+                    for endpoint in (getattr(holder, key, None), extra.get(key)):
+                        if endpoint and not str(endpoint).strip().startswith("stdio://"):
+                            return "unknown"
+                if not has_identity:
+                    return "unknown"
                 return workspace.default_holder_liveness_checker(holder)
             m = data.data
             if (not m or m.get("jobId") != holder.job_id or not m.get("runId")
                     or m["runId"] != holder.run_id):
                 return "unknown"
             if not any(type(m.get(k)) is int and m[k] > 0 for k in ("childPid", "supervisorPid")):
-                if (m.get("state") not in TERMINAL_STATES or not m.get("launcherPid")
-                        or not m.get("launcherPidStartTime")):
+                if m.get("state") not in TERMINAL_STATES or not has_identity:
                     return "unknown"
-                if _is_pid_alive_or_unknown(m["launcherPid"], m["launcherPidStartTime"]):
+                launcher = m.get("launcherPid")
+                start = m.get("launcherPidStartTime")
+                if launcher and start:
+                    if _is_pid_alive_or_unknown(launcher, start):
+                        return "alive"
+                elif launcher and is_pid_alive(launcher):
                     return "alive"
                 if workspace.default_holder_liveness_checker(holder) != "dead":
                     return "unknown"
@@ -7809,6 +7821,11 @@ def cmd_handback(args: argparse.Namespace) -> int:
                     or (args.epoch is not None and not recorded.get("epoch"))
                     or (args.clear_stale and recorded.get("kind") != "exec")):
                 raise workspace.CheckoutStateError("No matching takeover to hand back")
+            if args.clear_stale:
+                pid = recorded.get("pid")
+                if (type(pid) is not int or not 0 < pid <= 2**31 - 1
+                        or _inspect_process_identity(pid, recorded.get("pidStartTime")) != PID_IDENTITY_GONE_OR_REUSED):
+                    raise workspace.CheckoutStateError("Cannot confirm exec takeover process has exited")
         disk.update(takeover=None, takeoverPending=False, handedBackAt=now_iso(), state="cancelled")
         return disk
 

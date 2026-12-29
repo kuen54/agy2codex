@@ -4074,7 +4074,22 @@ class TestAppServerBackendE2E(unittest.TestCase):
             finally:
                 proc.kill()
 
-    def test_r2_cancel_and_takeover_terminate_private_group_after_leader_exit(self):
+    def test_p0_leaderless_group_blocks_release_without_authorizing_signals(self):
+        group = 99999998
+        start = "utc-v1:Thu Jan  2 00:00:00 2020"
+        ps = subprocess.CompletedProcess([], 0, "99999997 99999998 S Fri Jan  3 00:00:00 2020")
+        proc = mock.Mock(pid=group)
+        proc.poll.return_value = 0
+        with mock.patch.object(os, "killpg") as probe, \
+                mock.patch.object(os, "kill", side_effect=ProcessLookupError()), \
+                mock.patch.object(subprocess, "run", return_value=ps):
+            self.assertEqual(dc.workspace.group_identity(group, start), "unknown")
+            self.assertTrue(dc.workspace.process_group_live(dict(childPgid=group, childPidStartTime=start)))
+            dc.workspace.signal_owned_child(proc, signal.SIGKILL, start)
+            self.assertFalse(dc.terminate_pid_gracefully(group, expected_start_time=start))
+            self.assertTrue(all(call.args == (group, 0) for call in probe.call_args_list))
+
+    def test_r2_cancel_and_takeover_require_verified_group_leader(self):
         for action, orphan in (("cancel", False), ("takeover", True)):
             job = "group-" + action
             code = ("import subprocess,sys,time\n"
@@ -4096,21 +4111,37 @@ class TestAppServerBackendE2E(unittest.TestCase):
                     reaper = threading.Thread(target=proc.wait, daemon=True)
                     reaper.start()
                     rc, out = self._gate_cli(action, job)
-                    self.assertEqual(rc, 0, out)
                     reaper.join(timeout=3)
-                    self.assertFalse(dc.workspace.process_group_live(m))
+                    self.assertEqual(dc.workspace.process_group_live(m), orphan)
                     state = dc.workspace.inspect_checkout_state(self.delegations, self.repo)
-                    self.assertFalse(state and state.writer)
+                    if orphan:
+                        self.assertNotEqual(rc, 0, out)
+                        self.assertTrue(state and state.writer)
+                    else:
+                        self.assertEqual(rc, 0, out)
+                        self.assertFalse(state and state.writer)
                 finally:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
 
-    def test_r2_stdio_close_kills_orphan_after_stdin_eof(self):
-        script = _write_executable(self.root / "child", "#!/bin/sh\nsleep 15 &\nread line\nexit 0\n")
+    def test_r2_stdio_close_kills_verified_group_after_stdin_eof(self):
+        ready = self.root / "ready"
+        script = _write_executable(self.root / "child", (
+            "#!/usr/bin/env python3\n"
+            "import pathlib, signal, subprocess, sys\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "child = subprocess.Popen(['sleep', '15'])\n"
+            f"pathlib.Path({str(ready)!r}).touch()\n"
+            "sys.stdin.readline()\n"
+            "child.wait()\n"))
         client = dc.app_server_backend.AppServerClient(codex_bin=str(script))
         pid = client.pid
         try:
-            client.close(grace_timeout=0.15)
+            deadline = time.monotonic() + 3
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists())
+            self.assertEqual(client.close(grace_timeout=0.15, terminate_timeout=0.1), -signal.SIGKILL)
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline and dc.workspace.process_group_live({"childPid": pid}):
                 time.sleep(0.02)
@@ -4175,6 +4206,22 @@ class TestAppServerBackendE2E(unittest.TestCase):
         self.assertFalse(wt.exists())
         self.assertIsNone(dc.workspace.inspect_checkout_state(self.delegations, wt))
 
+    def test_p0_reader_requires_local_proof_without_launcher_start_or_manifest(self):
+        check = dc._holder_checker(self.delegations)
+        reader = dc.ReaderHolder("gate", "r1", 99999999, "utc-v1:dead")
+        incomplete = dc.ReaderHolder("gate", "r1", 99999999)
+        self.assertEqual(check(reader), "dead")
+        self.assertEqual(check(incomplete), "unknown")
+        for field, value in (("extra", {"remoteEndpoint": "unix:///tmp/remote"}),
+                             ("appServerUrl", "unix:///tmp/remote")):
+            remote = dc.ReaderHolder("gate", "r1", 99999999, "utc-v1:dead")
+            object.__setattr__(remote, field, value)
+            self.assertEqual(check(remote), "unknown")
+        for launcher in (99999999, None, os.getpid()):
+            self._gate_job(mode="readonly", state="failed", launcherPid=launcher)
+            self.assertEqual(check(reader) == "dead", launcher != os.getpid())
+            self.assertEqual(check(incomplete), "unknown")
+
     def test_r2_reader_fallback_does_not_release_active_or_mismatched_runs(self):
         check = dc._holder_checker(self.delegations)
         reader = dc.ReaderHolder("gate", "r1", 99999999, "utc-v1:dead")
@@ -4183,6 +4230,22 @@ class TestAppServerBackendE2E(unittest.TestCase):
             m = dict(state="failed", launcherPid=99999999, launcherPidStartTime="utc-v1:dead")
             self._gate_job(mode="readonly", **dict(m, **fields))
             self.assertNotEqual(check(reader), "dead")
+
+    def test_p0_clear_stale_missing_holder_requires_dead_exec_identity(self):
+        for pid, identity in ((None, "gone_or_reused"), (0, "gone_or_reused"), (True, "gone_or_reused"),
+                              (123, "same"), (123, "unknown"), (123, "gone_or_reused")):
+            takeover = dict(kind="exec", epoch="epoch", pid=pid, pidStartTime="utc-v1:start")
+            self._gate_job(state="human_takeover", takeover=takeover)
+            with self.subTest(pid=pid, identity=identity), \
+                    mock.patch.object(dc, "_inspect_process_identity", return_value=identity) as inspect:
+                code, out = self._gate_cli("handback", "gate", "--clear-stale")
+                if pid == 123:
+                    inspect.assert_called_once_with(pid, takeover["pidStartTime"])
+                if pid == 123 and identity == "gone_or_reused":
+                    self.assertEqual((code, out["state"], out["takeover"]), (0, "cancelled", None))
+                else:
+                    self.assertNotEqual(code, 0)
+                    self.assertEqual(dc.read_manifest_locked(self.delegations, "gate")["takeover"], takeover)
 
     def test_r2_handback_recovers_between_holder_and_manifest_writes(self):
         self._gate_job()
@@ -4198,6 +4261,27 @@ class TestAppServerBackendE2E(unittest.TestCase):
         code, out = self._gate_cli("handback", "gate", "--epoch", epoch)
         self.assertEqual((code, out["state"], out["takeover"]), (0, "cancelled", None))
         dc.acquire_repo_lock(self.delegations, str(self.repo), "other")
+
+    def test_p0_repair_recognizes_historical_worktrees_and_missing_subdirs(self):
+        wt = dc.app_server_backend.create_managed_worktree(self.repo, self.delegations, "gate")
+        missing = self.delegations / "worktrees" / "retired"
+        other = self.root / "unrelated"
+        other.mkdir()
+        def blocker(**fields):
+            m = self._gate_job(**fields)
+            return dc.workspace._manifest_blocker(m, m["repoRoot"], None, self.delegations)
+
+        self.assertIsNone(blocker(workDir=str(wt), managedWorktree=True))
+        self.assertIsNone(blocker(workDir=str(wt), backend="exec", isWorktree=True))
+        self.assertIsNone(blocker(workDir=str(wt / "gone"), checkoutRealpath=str(wt), isWorktree=True))
+        self.assertIsNone(blocker(workDir=str(self.repo / "gone")))
+        self.assertIsNone(blocker(workDir=str(missing), managedWorktree=True, worktreeCleanedAt=dc.now_iso()))
+        self.assertIsNone(blocker(schemaVersion=2, workDir=str(missing), checkoutRealpath=str(missing),
+                                  managedWorktree=True, worktreeCleanedAt=dc.now_iso()))
+        self.assertIsNone(blocker(job="retired", workDir=str(missing), isWorktree=True))
+        for path, worktree in ((other, False), (other, True), (missing, True)):
+            self.assertEqual(blocker(job="retired", state="running", workDir=str(path),
+                                     checkoutRealpath=str(path), isWorktree=worktree), "invalid_manifest")
 
     def test_r2_takeover_and_repair_resolve_all_checkout_references(self):
         subdir = self.repo / "sub"

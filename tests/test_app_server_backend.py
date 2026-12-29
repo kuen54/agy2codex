@@ -2561,7 +2561,7 @@ class TestStdioAppServerIntegration(unittest.TestCase):
         self.assertEqual(result.steer_receipts[0]["observationOutcome"], "delivered")
 
     def test_r2_stalled_drain_without_thread_read_is_unverifiable(self):
-        client = mock.Mock(_reader_drained=threading.Event(), _eof_event=threading.Event())
+        client = mock.Mock(_reader_drained=threading.Event(), _eof_event=threading.Event(), _eof_error=None)
         self.assertIs(asb.AppServerClient.drain_notifications(client, 0), False)
         client._eof_event.set()
         self.assertIs(asb.AppServerClient.drain_notifications(client, 0), True)
@@ -2585,6 +2585,55 @@ class TestStdioAppServerIntegration(unittest.TestCase):
         self.assertEqual(drain.call_count, 2)
         receipt, = result.steer_receipts
         self.assertEqual((receipt["rpcOutcome"], receipt["observationOutcome"]), ("acked", "unverifiable"))
+
+    def test_p0_steer_partial_read_and_abnormal_eof_cannot_prove_absence(self):
+        client = mock.Mock(_reader_drained=threading.Event(), _eof_event=threading.Event(), _eof_error=None)
+        client._signal_read_wakeup.side_effect = lambda: asb.AppServerClient._mark_transport_broken(
+            client, OSError("writer failed"))
+        self.assertFalse(asb.AppServerClient.drain_notifications(client, 0))
+        self.assertFalse(asb.AppServerClient.drain_notifications(client, 0))
+        client._eof_error = None
+        client._closed = client._closing = False
+        client._iter_raw_lines.side_effect = OSError("reader failed")
+        asb.AppServerClient._reader_loop(client)
+        self.assertFalse(asb.AppServerClient.drain_notifications(client, 0))
+
+        for status, echoed, expected in (("inProgress", "other", "unverifiable"),
+                                         (None, "other", "unverifiable"),
+                                         ("inProgress", "cid", "delivered"),
+                                         ("completed", "other", "not_observed")):
+            paths = []
+            def steer(_turn):
+                reply = asb.send_control_command(paths[0], {"cmd": "steer", "message": "more", "clientId": "cid"})
+                self.assertTrue(reply["ok"])
+
+            item = dict(type="userMessage", id="current", clientId=echoed)
+            turn = dict(id="turn_mock_001", status=status, items=[item])
+            read = {"thread": dict(id="thr_mock_001", turns=[turn])}
+            with self.subTest(status=status, echoed=echoed), \
+                    mock.patch.object(asb.AppServerClient, "thread_read", return_value=read), \
+                    mock.patch.object(asb.AppServerClient, "drain_notifications", return_value=status is None):
+                result = asb.run_app_server_round(self._v2_config("delivery_legacy"),
+                    on_control_socket_ready=lambda path, _: paths.append(path), on_turn_ready=steer)
+                receipt, = result.steer_receipts
+                self.assertEqual((receipt["rpcOutcome"], receipt["observationOutcome"]), ("acked", expected))
+
+    def test_p0_fork_rejects_conflict_from_either_rpc_before_submit(self):
+        original = asb.AppServerClient.thread_read
+        def empty_child(client, tid, **kwargs):
+            if tid == "source":
+                return original(client, tid, **kwargs)
+            return {"thread": {"id": tid, "turns": []}}
+
+        for scenario, read in (("fork_ok", empty_child), ("fork_read", original)):
+            cfg = self._v2_config(scenario, session_op="fork", fork_source_thread_id="source",
+                                  fork_last_turn_id="a")
+            with self.subTest(scenario=scenario), \
+                    mock.patch.object(asb.AppServerClient, "thread_read", autospec=True, side_effect=read) as calls:
+                result = asb.run_app_server_round(cfg)
+                self.assertIn("prefix", result.error_message)
+                self.assertEqual(calls.call_count, 1 if scenario == "fork_ok" else 2)
+                self.assertNotIn("turn/start", [r["method"] for r in self._v2_rpcs()])
 
     def test_r2_fork_rejects_extra_turn_after_explicit_boundary(self):
         cfg = self._v2_config("fork_ok", session_op="fork", fork_source_thread_id="source",
