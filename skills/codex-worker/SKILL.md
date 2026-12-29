@@ -12,7 +12,7 @@ Orchestrate OpenAI Codex CLI as a delegated coding worker from Antigravity (`agy
 1. **Permission modes**:
    - Default is `--mode yolo` (`--dangerously-bypass-approvals-and-sandbox` on `exec`; `approvalPolicy="never"` + `danger-full-access` on `app-server`, where only `--mode yolo` auto-approves escalated approval requests): full-speed non-interactive execution without approval deadlocks.
    - Use `--mode workspace` (`-c approval_policy="never" --sandbox workspace-write` on `exec`; `workspace-write` on `app-server`, where escalated permission/command/file approvals are **declined** rather than auto-approved) when the user asks for lighter workspace-only sandboxing.
-   - **Use `--mode readonly` as the standard mode for all read-only code/design reviews and audits** (`-c approval_policy="never" --sandbox read-only` on `exec`; `sandbox: "read-only"` / `sandboxPolicy: {"type": "readOnly"}` + `approvalPolicy="never"` on `app-server`, where escalated approvals are **declined** just like `workspace`): **skips the repo single-writer lock** on both backends and is preserved across `resume` rounds. Sharded module reviews on the same repo can run concurrently on the main checkout with **zero `--worktree` overhead** and zero write-lock contention.
+   - **Use `--mode readonly` as the standard mode for all read-only code/design reviews and audits** (`-c approval_policy="never" --sandbox read-only` on `exec`; `sandbox: "read-only"` / `sandboxPolicy: {"type": "readOnly"}` + `approvalPolicy="never"` on `app-server`, where escalated approvals are **declined** just like `workspace`): **registers a checkout reader** on both backends and is preserved across `resume` rounds. Sharded module reviews on the same repo can run concurrently on the main checkout with **zero `--worktree` overhead** and zero write-lock contention.
    - Never pass `--ephemeral` (breaks session persistence and `codex resume` takeover) or `--full-auto`.
    - Always rely on Git (`baseCommit` is recorded automatically), repo single-writer locks (or `--worktree` for concurrent writes / `--mode readonly` for concurrent read-only reviews), and explicit forbidden actions in the spec for safety.
 
@@ -51,15 +51,23 @@ Orchestrate OpenAI Codex CLI as a delegated coding worker from Antigravity (`agy
 
 4. **Zero-config parent lineage & Delegation Manifest v1**:
    - `agy2codex` automatically reads `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_ROOT_CONVERSATION_ID`, and `ANTIGRAVITY_APP_DATA_DIR` from the environment, scrubs Antigravity secrets from the child Codex process, and writes live Delegation Manifest v1 files (`schemaVersion: 1`, `harness: "agy2codex"`) to `~/.gemini/antigravity-cli/delegations/<jobId>.json` so monitors like AGYMonitor link parent `AGY` and child `CDX` automatically.
-   - For **local execution results** (`done` / `need_parent_input` / `blocked` / `failed`), `phase: "finalizing"` may appear while `state` is still `"running"` (draining/closing), and terminal state is never published before process exit. By contrast, **external stop commands (`cancel` / `takeover`)** write the protected state (`cancelled` / `human_takeover`) immediately to fence against races, then stop the worker and verify `childStopped` before releasing the repo lock or launching `takeover --exec` (if stop is unconfirmed, the repo lock is kept and verification is required on retry).
+   - For **local execution results** (`done` / `need_parent_input` / `blocked` / `failed`), `phase: "finalizing"` may appear while `state` is still `"running"` (draining/closing), and terminal state is never published before process exit. By contrast, **external stop commands (`cancel` / `takeover`)** write the protected state (`cancelled` / `human_takeover`) immediately to fence against races, then stop the worker and verify `childStopped` before releasing or converting occupancy (if stop is unconfirmed, the repo lock is kept and verification is required on retry).
    - Only pass `--parent` / `--root-parent` when running outside an Antigravity session or testing explicitly.
 
 5. **Single-writer safety, `--mode readonly`, & `--worktree` isolation**:
    - By default, mutating `agy2codex start` jobs (`--mode yolo` / `--mode workspace`) acquire a repo-scoped single-writer lock (`~/.gemini/antigravity-cli/delegations/locks/`). If another active Codex job holds the repo lock, it fails fast naming the blocking `jobId`—never force-delete another live job's lock.
-   - **`--mode readonly` (lock-free read-only reviews/audits)**: Skips the repo single-writer lock on both `exec` and `app-server` (across `start`, `resume`, `finalize`, `cancel`, and `takeover`), so multiple concurrent read-only reviews can run on the main checkout with **zero `--worktree` overhead** and zero write-lock contention.
+   - `--mode readonly` registers a reader alongside other readers or a writer. Cleanup must wait for all of them. Foreign writes inside a managed checkout need `--allow-foreign-worktree` and normal writer access.
    - Pass `--worktree` to run concurrent **mutating** Codex jobs in isolated Git worktrees on the same repository (bypasses the repo single-writer lock on both backends):
      - On `exec`: uses Codex CLI's `--worktree` checkout (discovered into `manifest.workDir`).
-     - On `app-server`: `agy2codex` creates a managed detached Git worktree under `<delegations_dir>/worktrees/<jobId>` (`isWorktree: true`, `managedWorktree: true`) and leaves it intact on `done` so you can inspect/verify/merge `manifest.workDir`. Default `agy2codex cleanup` removes expired managed worktrees **non-forcefully** (dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests so edits and commits are never lost). Once you have audited, merged/applied, and verified edits from a managed worktree, immediately run `agy2codex cleanup --job <jobId> --worktree-only --force-worktree` to remove only the worktree and prune git metadata while keeping the manifest, logs, and `repeatedFileEdits` history intact (stamps `worktreeCleanedAt`; never touches active jobs).
+     - On `app-server`: `agy2codex` creates a managed detached Git worktree under `<delegations_dir>/worktrees/<jobId>` (`isWorktree: true`, `managedWorktree: true`) and leaves it intact on `done` so you can inspect/verify/merge `manifest.workDir`. Default `agy2codex cleanup` removes expired managed worktrees **non-forcefully** (dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests so edits and commits are never lost). Once you have audited, merged/applied, and verified edits from a managed worktree, immediately run `agy2codex cleanup --job <jobId> --worktree-only --force-worktree` to remove only the worktree and unregister it while keeping the manifest, logs, and `repeatedFileEdits` history intact (stamps `worktreeCleanedAt`; never touches active jobs).
+
+## Context and recovery
+
+- Use `--request-id ID` on start, resume, steer, handoff or fork for safe replay. Investigate pending or unknown receipts before retrying. Match steer `clientUserMessageId` with `steerReceipts` and check `undeliveredSteers`. Unverifiable delivery remains unknown.
+- New results include `discovered_invariants` and `tried_and_rejected`. Inspect `round-<N>-record.json`, `baseDirty` and `roundDiffStat`. Treat `wait` integrity errors (exit 1 with null result) as failed verification.
+- Inspect history with `read <jobId> --view summary|items|commands|diff|result [--round N] [--from-round N] [--item ID] [--cmd-tail N] [--max-bytes N] --json`. This takes no locks.
+- At 75% fill or after compaction, consider `handoff <jobId> --spec <file> --dry-run`. Review the bundle before live delivery. Limit it with `--from-round`, `--max-handoff-tokens`, `--max-handoff-bytes` and `--cmd-tail`. If injection is uncertain, avoid resume. On start or handoff, opt into prior lessons with `--include-pitfalls job:<id>|same-lineage` only when relevant (default off, suppressed for readonly).
+- `fork <jobId> --message ... [--at-turn ID]` requires the same app-server URL and Codex home. Use absolute Unix socket paths. Fork and handoff inherit mode by default and create independent jobs. Use `--worktree` for concurrent writes.
 
 ## Parallel Planning & Swarm Concurrency Blueprint (Writing Plans for Codex)
 
@@ -169,7 +177,7 @@ Write a self-contained spec (e.g. under your scratch directory or `/tmp/codex-sp
 - `<exact lint or smoke check command>`
 ```
 
-For **read-only code/design reviews**, launch with **`--mode readonly`** (lock-free on the main checkout, zero `--worktree` overhead, safe for concurrent sharded module reviews) and use this compact Review Spec pattern (keeping the same `Allowed Files` / `Forbidden Actions` / `Deterministic Verification Commands` sections):
+For **read-only code/design reviews**, launch with **`--mode readonly`** (registered on the main checkout, zero `--worktree` overhead, safe for concurrent sharded module reviews) and use this compact Review Spec pattern (keeping the same `Allowed Files` / `Forbidden Actions` / `Deterministic Verification Commands` sections):
 
 ```markdown
 # Task: Read-Only Review — <Scope / Commit Range>
@@ -204,7 +212,7 @@ agy2codex start \
   [--worktree] \
   [--image /abs/path/to/mockup.png]
 
-# Sharded read-only reviews run concurrently on the main checkout with --mode readonly (lock-free, zero --worktree overhead)
+# Sharded read-only reviews run concurrently on the main checkout with --mode readonly (registered reader, zero --worktree overhead)
 agy2codex start --repo /abs/path/to/repo --mode readonly --spec /abs/path/to/review-a.md --title "Audit module A"
 agy2codex start --repo /abs/path/to/repo --mode readonly --spec /abs/path/to/review-b.md --title "Audit module B"
 
@@ -251,7 +259,7 @@ When `wait` returns `state: "need_parent_input"`:
 
 ### Step 4: `human_takeover` Rule (HARD STOP)
 
-If the user runs `agy2codex takeover <jobId>` (e.g., from AGYMonitor's "Copy Takeover Command" or directly in terminal), the manifest atomically flips to `state: "human_takeover"` immediately to fence against races, then stops Codex (via graceful `turn/interrupt` over the private control socket on `app-server`, then signal fallback if needed) and verifies `childStopped` before releasing the repo lock or launching `takeover --exec` (if stop is unconfirmed, the repo lock is kept and verification is required on retry).
+If the user runs `agy2codex takeover <jobId>` (e.g., from AGYMonitor's "Copy Takeover Command" or directly in terminal), the manifest atomically flips to `state: "human_takeover"` immediately to fence against races, then stops Codex (via graceful `turn/interrupt` over the private control socket on `app-server`, then signal fallback if needed) and verifies `childStopped` before releasing or converting occupancy (if stop is unconfirmed, the repo lock is kept and verification is required on retry).
 
 When `wait` or `status` reports `state: "human_takeover"`:
 - **IMMEDIATELY STOP** editing files in that repository.
@@ -268,7 +276,7 @@ Never accept Codex's `status: "done"` on faith. Before reporting completion to t
    ```bash
    agy2codex cleanup --job <jobId> --worktree-only --force-worktree
    ```
-   This deletes the managed worktree (preventing multi-GB build-cache buildup on disk) and prunes git worktree metadata while keeping the manifest, logs, and `repeatedFileEdits` history intact (stamps `worktreeCleanedAt`; never touches active jobs).
+   This retains logs, manifest and edit history. Repo-wide pruning in this mode requires `--prune-git`.
 
 ## Lifecycle Utilities
 
@@ -278,13 +286,14 @@ Never accept Codex's `status: "done"` on faith. Before reporting completion to t
 - `agy2codex watch <jobId> [--timeout <sec>] [--raw]`: Stream live deltas, tool calls, plan/diff updates, token usage, and steer events from `stream.jsonl` / `events.jsonl`.
 - `agy2codex steer <jobId> (--message ... | --message-file ... | --spec ...) [--image ...]`: Inject mid-flight `turn/steer` input into an active `app-server` turn.
 - `agy2codex cancel <jobId>`: Immediately write protected `cancelled` state to fence against races, stop Codex cleanly (`turn/interrupt` on `app-server` before signal fallback), and verify `childStopped` before releasing the repo lock (if unconfirmed, keep the lock and verify on retry).
-- `agy2codex takeover <jobId> [--exec]`: Immediately write protected `human_takeover` state to fence against races, stop Codex cleanly without waking a retry loop, and verify `childStopped` before releasing the repo lock or launching `--exec` into `codex resume --all --include-non-interactive <childThreadId>` (if unconfirmed, keep the lock and verify on retry).
-- `agy2codex cleanup [--max-age-hours 24] [--job <jobId> ...] [--worktree-only] [--force-worktree] [--dry-run]`: Prune finished manifests, job artifacts, stale locks, and `app-server` managed worktrees. Default mode is **non-forceful** (dirty worktrees with uncommitted/untracked files and detached-HEAD worktrees with unreferenced commits not reachable from any branch or tag are preserved along with their manifests so edits and commits are never lost). Pass repeatable `--job <jobId>` to target specific finished job(s) immediately (bypassing `--max-age-hours`), `--worktree-only` to remove and unregister only the removed managed worktree(s) cleanly while keeping manifests/logs/`repeatedFileEdits` and preserved sibling refs intact (stamps `worktreeCleanedAt`), and `--force-worktree` as an explicit opt-in to remove dirty/locked/detached worktrees after changes are merged/verified (runs repo-wide `git worktree prune`, and cleans orphan worktrees without manifests during full cleanup). Active (`starting`/`running`), live-PID, or remote-unconfirmed-stop jobs are **never** touched, even with `--job` or `--force-worktree`.
+- `takeover <jobId> --print-only` previews without changing the job. Live takeover reserves the checkout until explicit `handback <jobId> [--epoch ID] [--clear-stale]`. Even `resume --force` cannot bypass takeover.
+- `abandon <jobId> [--reason ...]` marks cancellation and quarantine without confirming physical stop. Verify independently before `cleanup --clear-quarantine <repo|jobId>`. For corrupt state first preview `cleanup --repair-corrupt-lock <repo> --dry-run`.
+- `cleanup [--max-age-hours 24] [--job <jobId> ...] [--worktree-only] [--force-worktree] [--prune-git] [--dry-run]` removes expired jobs and receipts. `--job` targets finished jobs immediately. Force can discard unmerged data. Active readers, writers, takeovers and quarantines still block removal.
 
 ## AGY Swarm Discipline
 
 When running inside an AGY Swarm:
-- **Workspace isolation for writes; `--mode readonly` for reviews**: Any Swarm Worker delegating **mutating** work to Codex MUST run in its own `workspace: "share"` (or `"branch"`), OR pass `--worktree` to `agy2codex start`, so Codex edits never collide with other workers or the coordinator's working tree. Pure read-only reviewers/auditors should use `--mode readonly` directly on the main checkout (lock-free, zero `--worktree` overhead).
+- **Workspace isolation for writes; `--mode readonly` for reviews**: Any Swarm Worker delegating **mutating** work to Codex MUST run in its own `workspace: "share"` (or `"branch"`), OR pass `--worktree` to `agy2codex start`, so Codex edits never collide with other workers or the coordinator's working tree. Pure read-only reviewers/auditors should use `--mode readonly` directly on the main checkout (registered reader, zero `--worktree` overhead).
 - **Mandatory `repeatedFileEdits` pass-through & no fresh-worker bypass**: Any Swarm Worker that sees non-null `repeatedFileEdits` from `wait` or `status` MUST include it verbatim in its report to the Coordinator (never silently drop it behind "tests pass"), and must never evade the 2-round circuit breaker by spawning a fresh worker for R3/R4/R5+ on the same file.
 - **Maximum depth = 2 layers**: Allow `Coordinator -> Codex` or `Coordinator -> Swarm Worker -> Codex`. Never chain deeper (`Worker -> Sub-worker -> Codex`).
 - **No pass-through relays**: The agent invoking `agy2codex` MUST write the concrete spec, triage `need_parent_input`, and perform post-`done` `git diff` + test verification itself—never act as a dumb message forwarder.

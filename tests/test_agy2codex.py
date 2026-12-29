@@ -1170,6 +1170,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                     "verification": [],
                     "question_for_parent": None,
                     "options": [],
+                    "discovered_invariants": [],
+                    "tried_and_rejected": [],
                     "blocker_reason": None,
                 }
                 Path(out_file).write_text(json.dumps(result), encoding="utf-8")
@@ -1183,6 +1185,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                     "verification": [],
                     "question_for_parent": None,
                     "options": [],
+                    "discovered_invariants": [],
+                    "tried_and_rejected": [],
                     "blocker_reason": None,
                 }
                 Path(out_file).write_text(json.dumps(result), encoding="utf-8")
@@ -1197,6 +1201,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                     "verification": [],
                     "question_for_parent": None,
                     "options": [],
+                    "discovered_invariants": [],
+                    "tried_and_rejected": [],
                     "blocker_reason": None,
                 }
                 Path(out_file).write_text(json.dumps(result), encoding="utf-8")
@@ -1211,6 +1217,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                     "verification": [],
                     "question_for_parent": "Should fallback win?",
                     "options": ["no"],
+                    "discovered_invariants": [],
+                    "tried_and_rejected": [],
                     "blocker_reason": None,
                 }
                 print(json.dumps({
@@ -1224,6 +1232,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                     "verification": [],
                     "question_for_parent": None,
                     "options": [],
+                    "discovered_invariants": [],
+                    "tried_and_rejected": [],
                     "blocker_reason": None,
                 }
                 Path(out_file).write_text(json.dumps(result), encoding="utf-8")
@@ -1248,6 +1258,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                         "verification": [],
                         "question_for_parent": None,
                         "options": [],
+                        "discovered_invariants": [],
+                        "tried_and_rejected": [],
                         "blocker_reason": None,
                     }
                     Path(out_file).write_text(json.dumps(result), encoding="utf-8")
@@ -1285,6 +1297,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                     "verification": [],
                     "question_for_parent": "Should I also create wt.txt?",
                     "options": ["yes", "no"],
+                    "discovered_invariants": [],
+                    "tried_and_rejected": [],
                     "blocker_reason": None,
                 }
                 Path(out_file).write_text(json.dumps(result), encoding="utf-8")
@@ -1299,6 +1313,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                     "verification": [],
                     "question_for_parent": "Should I name the file alpha.txt or beta.txt?",
                     "options": ["alpha.txt", "beta.txt"],
+                    "discovered_invariants": [],
+                    "tried_and_rejected": [],
                     "blocker_reason": None,
                 }
                 Path(out_file).write_text(json.dumps(result), encoding="utf-8")
@@ -1324,6 +1340,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                 "verification": [{"command": f"test -f {target_name}", "passed": True, "output_excerpt": "ok"}],
                 "question_for_parent": None,
                 "options": [],
+                "discovered_invariants": [],
+                "tried_and_rejected": [],
                 "blocker_reason": None,
             }
             Path(out_file).write_text(json.dumps(result), encoding="utf-8")
@@ -1633,6 +1651,24 @@ class TestMockCodexLifecycle(unittest.TestCase):
             (custom_app_dir / "delegations").resolve(),
         )
         self._run_cli("wait", cu_started["jobId"], "--timeout", "10", env_override=custom_env)
+
+    def test_phase2_exec_worktree_registers_on_discovery(self):
+        for mode in ("readonly", "workspace"):
+            home = self.root / ("exec-" + mode)
+            env = dict(self.base_env, CODEX_HOME=str(home))
+            rc, data = self._run_cli("start", "--repo", str(self.repo), "--mode", mode,
+                                     "--worktree", "--prompt", "MODE:SLEEP_TAKEOVER", env_override=env)
+            self.assertEqual(rc, 0, data)
+            job = data["jobId"]
+            try:
+                checkout = data["workDir"]
+                self.assertNotEqual(checkout, str(self.repo))
+                state = dc.workspace.inspect_checkout_state(self.delegations, checkout)
+                holder = state.readers[job] if mode == "readonly" else state.writer
+                self.assertEqual((holder.job_id, holder.run_id), (job, data["runId"]))
+            finally:
+                self.assertEqual(self._run_cli("cancel", job, env_override=env)[0], 0)
+            self.assertIsNone(dc.workspace.inspect_checkout_state(self.delegations, checkout))
 
     def test_worktree_discovers_session_meta_cwd_across_start_resume_wait(self) -> None:
         rc_st, started = self._run_cli(
@@ -2626,6 +2662,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                     "verification": [],
                     "question_for_parent": None,
                     "options": [],
+                    "discovered_invariants": [],
+                    "tried_and_rejected": [],
                     "blocker_reason": None
                 }}), encoding="utf-8")
                 print(json.dumps({{"type": "turn.completed"}}), flush=True)
@@ -2699,7 +2737,7 @@ class TestMockCodexLifecycle(unittest.TestCase):
         self.assertEqual(m_after.get("state"), "running")
         self.assertFalse((job_dir / "result.json").exists())
         self.assertTrue(lock_path.exists())
-        lock_after = dc.read_json_file(lock_path) or {}
+        lock_after = dc.read_json_file(lock_path)["writer"] or {}
         self.assertEqual(lock_after.get("runId"), "r2-newrun")
 
         # Also test mid-flight superseding (manifest & lock move to r2-newrun AFTER spawn, BEFORE finalize)
@@ -2747,8 +2785,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                 mpath.write_text(json.dumps(m), encoding="utf-8")
                 lpath = Path({str(lock_path)!r})
                 lk = json.loads(lpath.read_text(encoding="utf-8"))
-                lk["round"] = 2
-                lk["runId"] = "r2-newrun"
+                lk["writer"]["round"] = 2
+                lk["writer"]["runId"] = "r2-newrun"
                 lpath.write_text(json.dumps(lk), encoding="utf-8")
                 Path({str(result_file)!r}).write_text(json.dumps({{
                     "status": "done",
@@ -2757,6 +2795,8 @@ class TestMockCodexLifecycle(unittest.TestCase):
                     "verification": [],
                     "question_for_parent": None,
                     "options": [],
+                    "discovered_invariants": [],
+                    "tried_and_rejected": [],
                     "blocker_reason": None
                 }}), encoding="utf-8")
                 print(json.dumps({{"type": "turn.completed"}}), flush=True)
@@ -3022,6 +3062,12 @@ class TestAuditR1Hardening(unittest.TestCase):
                 "round": 1,
                 "state": "need_parent_input",
                 "lastTool": "error: stale round 1 failure",
+                "tokenUsage": {"total": {"totalTokens": 100}},
+                "roundTokenUsage": {"totalTokens": 50},
+                "contextWindowFillPct": 90,
+                "lastInputFillPct": 80,
+                "handoffRecommended": True,
+                "compactionCount": 1,
                 "lastEventAt": old_started,
                 "startedAt": old_started,
                 "endedAt": old_started,
@@ -3057,6 +3103,10 @@ class TestAuditR1Hardening(unittest.TestCase):
         self.assertEqual(captured_pre_spawn.get("state"), "starting")
         self.assertEqual(captured_pre_spawn.get("round"), 2)
         self.assertIsNone(captured_pre_spawn.get("lastTool"))
+        for key in ("tokenUsage", "roundTokenUsage", "contextWindowFillPct", "lastInputFillPct"):
+            self.assertIsNone(captured_pre_spawn[key])
+        self.assertFalse(captured_pre_spawn["handoffRecommended"])
+        self.assertEqual(captured_pre_spawn["compactionCount"], 1)
         self.assertIsNone(captured_pre_spawn.get("errorSummary"))
         # Lock must also be released on failure inside cmd_resume
         self.assertFalse(lock_path.exists())
@@ -3114,6 +3164,8 @@ class TestAuditR1Hardening(unittest.TestCase):
                     "verification": [],
                     "question_for_parent": None,
                     "options": [],
+                    "discovered_invariants": [],
+                    "tried_and_rejected": [],
                     "blocker_reason": None
                 }}), encoding="utf-8")
                 """
@@ -3328,6 +3380,8 @@ DUAL_MOCK_CODEX_SCRIPT = textwrap.dedent(
             "verification": [],
             "question_for_parent": None,
             "options": [],
+            "discovered_invariants": [],
+            "tried_and_rejected": [],
             "blocker_reason": None,
         }
         if out_file:
@@ -3422,6 +3476,8 @@ DUAL_MOCK_CODEX_SCRIPT = textwrap.dedent(
                 "verification": [],
                 "question_for_parent": None,
                 "options": [],
+                "discovered_invariants": [],
+                "tried_and_rejected": [],
                 "blocker_reason": None,
             })
             send({
@@ -3465,6 +3521,8 @@ DUAL_MOCK_CODEX_SCRIPT = textwrap.dedent(
                 "verification": [],
                 "question_for_parent": "Should we use A or B?",
                 "options": ["Option A", "Option B"],
+                "discovered_invariants": [],
+                "tried_and_rejected": [],
                 "blocker_reason": None,
             })
             send({
@@ -3499,6 +3557,8 @@ DUAL_MOCK_CODEX_SCRIPT = textwrap.dedent(
                 "verification": [],
                 "question_for_parent": None,
                 "options": [],
+                "discovered_invariants": [],
+                "tried_and_rejected": [],
                 "blocker_reason": None,
             })
             if "DELAY_EXIT" in prompt_text:
@@ -3563,6 +3623,8 @@ DUAL_MOCK_CODEX_SCRIPT = textwrap.dedent(
                 "verification": [],
                 "question_for_parent": None,
                 "options": [],
+                "discovered_invariants": [],
+                "tried_and_rejected": [],
                 "blocker_reason": None,
             })
             send({
@@ -3637,13 +3699,19 @@ DUAL_MOCK_CODEX_SCRIPT = textwrap.dedent(
                 "diff": "--- a/README.md\\n+++ b/README.md\\n@@ -1 +1,2 @@\\n hello\\n+updated by app-server\\n",
             },
         })
+        if "MODE:COMPACT" in prompt_text:
+            send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
+                  "item": {"id": "compact-1", "type": "contextCompaction"}}})
         send({
             "method": "thread/tokenUsage/updated",
             "params": {
                 "threadId": thread_id,
                 "turnId": turn_id,
                 "tokenUsage": {
-                    "total": {"totalTokens": 1234, "inputTokens": 1000, "outputTokens": 234}
+                    "total": {"totalTokens": 1234, "inputTokens": 1000, "outputTokens": 234,
+                              "reasoningOutputTokens": 100, "cachedInputTokens": 500},
+                    "last": {"totalTokens": 750, "inputTokens": 600, "cachedInputTokens": 400},
+                    "modelContextWindow": 1000 if "MODE:HIGH_FILL" in prompt_text else 10000,
                 },
             },
         })
@@ -3654,6 +3722,8 @@ DUAL_MOCK_CODEX_SCRIPT = textwrap.dedent(
             "verification": [{"command": "echo ok", "passed": True, "output_excerpt": "ok"}],
             "question_for_parent": None,
             "options": [],
+            "discovered_invariants": ["README.md:1 verified header"],
+            "tried_and_rejected": ["Avoid the obsolete flag"],
             "blocker_reason": None,
         })
         mid = len(payload) // 2
@@ -3719,6 +3789,23 @@ DUAL_MOCK_CODEX_SCRIPT = textwrap.dedent(
             active_cwd = params.get("cwd") or os.getcwd()
             send({"id": req_id, "result": {"thread": {"id": active_thread_id}}})
             send({"method": "thread/started", "params": {"thread": {"id": active_thread_id}}})
+        elif method == "thread/inject_items":
+            injection = os.environ.get("MOCK_INJECTION")
+            if injection == "disconnect":
+                sys.exit(1)
+            if injection == "unsupported":
+                send({"id": req_id, "error": {"code": -32601, "message": "Unknown method"}})
+            else:
+                send({"id": req_id, "result": {}})
+        elif method in ("thread/read", "thread/fork"):
+            history = [{"id": name, "status": "completed", "items": []} for name in ("old", "latest")]
+            tid = params["threadId"]
+            if method == "thread/fork":
+                if params.get("lastTurnId") == "old":
+                    history = history[:1]
+                active_thread_id = tid = "forked-thread"
+                active_cwd = params["cwd"]
+            send({"id": req_id, "result": {"thread": {"id": tid, "turns": history}}})
         elif method == "thread/resume":
             active_thread_id = params.get("threadId") or "01999999-appsrv-7000-8000-000000000001"
             active_cwd = params.get("cwd") or os.getcwd()
@@ -3866,6 +3953,351 @@ class TestAppServerBackendE2E(unittest.TestCase):
             if ln.strip()
         ]
 
+    def _launch(self, *extra, prompt="run checks"):
+        rc, data = self._run_cli("start", "--repo", str(self.repo), "--prompt", prompt, *extra)
+        self.assertEqual(rc, 0, data)
+        return data["jobId"]
+
+    def _finished(self, job, expected=0):
+        rc, data = self._run_cli("wait", job, "--timeout", "10")
+        self.assertEqual(rc, expected, data)
+        return data["manifest"]
+
+    def _snapshot(self):
+        return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.delegations.rglob("*") if p.is_file()}
+
+    def test_phase2_request_pending_corrupt_and_combined_payload(self):
+        message = self.root / "message.txt"
+        message.write_text("first", encoding="utf-8")
+        args = ("resume", "missing-job", "--message", "inline", "--spec", str(message),
+                "--request-id", "pending")
+        store = dc.ReceiptStore(self.delegations)
+        payload = dc._request_intent(dc.build_parser().parse_args(args))
+        self.assertEqual(store.begin_or_replay("pending", "resume", payload).kind, "execute_new")
+        self.assertEqual(self._run_cli("cleanup", "--max-age-hours", "0")[1]["receipts"]["preserved"],
+                         ["pending"])
+        for phase in ("pre_spawn", "dispatched_uncertain"):
+            if phase == "dispatched_uncertain":
+                store.mark_dispatched("pending", job_id="missing-job", run_id="run1")
+            rc, pending = self._run_cli(*args)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual((pending["error"], pending["phase"]), ("in_progress_or_unknown", phase))
+        self.assertEqual(pending["jobId"], "missing-job")
+        message.write_text("second", encoding="utf-8")
+        self.assertEqual(self._run_cli(*args)[1]["error"], "payload_mismatch")
+        store.receipt_path("pending").write_text("{}", encoding="utf-8")
+        rc, data = self._run_cli(*args)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(data["error"], "corrupt_receipt")
+        self.assertFalse((self.delegations / "locks").exists())
+
+    def test_phase2_cleanup_partial_failure_and_targeted_prune(self):
+        for opt_in in (False, True):
+            job = self._launch("--worktree")
+            m = self._finished(job)
+            cmd = ["cleanup", "--job", job, "--worktree-only", "--force-worktree"]
+            if opt_in:
+                cmd.append("--prune-git")
+            backend = dc.app_server_backend
+            with mock.patch.dict(os.environ, self.base_env), mock.patch.object(dc, "_emit_json"),                     mock.patch.object(backend, "remove_managed_worktree",
+                                      wraps=backend.remove_managed_worktree) as remove:
+                self.assertEqual(dc.main(cmd), 0)
+                self.assertEqual(remove.call_args.kwargs["prune_repo"], opt_in)
+                self.assertFalse(Path(m["workDir"]).exists())
+        manifest = dc.manifest_path_for(self.delegations, job)
+        directory = Path(m["jobDir"])
+        rc, preview = self._run_cli("cleanup", "--job", job, "--dry-run")
+        self.assertEqual((rc, preview["removedJobs"]), (0, [job]))
+        self.assertTrue(manifest.exists())
+
+        def fail_removal(path):
+            self.assertEqual(path, directory)
+            self.assertFalse(manifest.exists())
+            raise OSError("simulated removal failure")
+
+        with mock.patch.dict(os.environ, self.base_env), mock.patch.object(dc, "_emit_json") as emit,                 mock.patch.object(dc.workspace.shutil, "rmtree", side_effect=fail_removal):
+            self.assertEqual(dc.main(["cleanup", "--job", job]), 1)
+        self.assertEqual(emit.call_args.args[0]["partialFailures"][0]["operation"], "rmtree")
+        self.assertTrue(directory.exists())
+
+    def test_phase2_read_active_without_liveness_or_locks(self):
+        job = self._launch()
+        m = self._finished(job)
+        path = dc.manifest_path_for(self.delegations, job)
+        dc.atomic_write_json(path, dict(m, state="running", supervisorPid=99999999))
+        before = self._snapshot()
+        with mock.patch.dict(os.environ, self.base_env), mock.patch.object(dc, "_emit_json") as emit,                 mock.patch.object(dc, "reconcile_manifest_liveness", side_effect=AssertionError),                 mock.patch.object(dc, "sync_session_workdir", side_effect=AssertionError),                 mock.patch.object(dc, "update_manifest_locked", side_effect=AssertionError),                 mock.patch.object(dc, "file_flock", side_effect=AssertionError),                 mock.patch.object(dc.workspace, "checkout_flock", side_effect=AssertionError):
+            self.assertEqual(dc.main(["read", job, "--from-round", "1", "--view", "result",
+                                      "--item", "r1:result:committed", "--json"]), 0)
+            self.assertEqual(emit.call_args.args[0]["results"][0]["integrity"], "ok")
+        self.assertEqual(self._snapshot(), before)
+        self.assertEqual(self._run_cli_raw("read", job).returncode, 0)
+        self.assertEqual(self._snapshot(), before)
+
+    def test_phase2_baseline_and_foreign_nested_repo(self):
+        unborn = self.root / "unborn"
+        subprocess.run(["git", "init", "-q", str(unborn)], check=True)
+        rc, err = self._run_cli("start", "--repo", str(unborn), "--worktree", "--prompt", "x")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(err["error"], "unborn_head")
+        untracked = self.repo / "untracked.txt"
+        untracked.write_text("dirty")
+        job = self._launch("--worktree")
+        m = self._finished(job)
+        self.assertTrue(m["baseDirty"])
+        wt = Path(m["workDir"])
+        self.assertFalse((wt / untracked.name).exists())
+        nested = wt / "nested"
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        rc, reader = self._run_cli("start", "--repo", str(nested), "--mode", "readonly",
+                                   "--prompt", "MODE:WAIT_INTERRUPT")
+        self.assertEqual(rc, 0, reader)
+        try:
+            state = dc.workspace.inspect_checkout_state(self.delegations, wt)
+            self.assertIn(reader["jobId"], state.readers)
+            self.assertEqual(self._run_cli("cleanup", "--job", job, "--worktree-only",
+                                           "--force-worktree")[1]["removedWorktrees"], [])
+        finally:
+            self._run_cli("cancel", reader["jobId"])
+
+    def test_phase2_commit_integrity_read_and_telemetry(self):
+        for backend in ("exec", "app-server"):
+            job = self._launch("--backend", backend, prompt="MODE:COMPACT MODE:HIGH_FILL")
+            m = self._finished(job)
+            directory = Path(m["jobDir"])
+            record = dc.read_json_file(directory / "round-1-record.json")
+            self.assertTrue(record["committed"])
+            self.assertEqual(record["schemaVersion"], 2)
+            result = Path(m["resultPath"])
+            raw = result.read_bytes()
+            self.assertEqual(record["resultSha256"], dc.compute_bytes_sha256(raw))
+            self.assertEqual(record["resultSha256"], m["committedResultSha256"])
+            self.assertEqual(record["resultPath"], result.name)
+            self.assertEqual(json.loads(raw), dc.read_json_file(directory / "result.json"))
+            self.assertEqual(dc.read_json_file(directory / "result.schema.json"), dc.RESULT_SCHEMA_V2)
+            self.assertNotIn("maxItems", (directory / "result.wire.schema.json").read_text())
+            if backend == "app-server":
+                self.assertEqual(m["contextWindowFillPct"], 75.0)
+                self.assertEqual(m["lastInputFillPct"], 60.0)
+                self.assertEqual(m["roundTokenUsage"]["totalTokens"], 1234)
+                self.assertEqual(record["compactionCount"], 1)
+                self.assertTrue(m["handoffRecommended"])
+                waited = self._run_cli_raw("wait", job)
+                self.assertIn("handoff", waited.stderr)
+                self.assertEqual(json.loads(waited.stdout)["resultIntegrity"], "ok")
+            before = self._snapshot()
+            for view in ("summary", "items", "commands", "diff", "result"):
+                rc, data = self._run_cli("read", job, "--round", "1", "--view", view, "--json")
+                self.assertEqual(rc, 0, data)
+                self.assertEqual(data, dc.context.read_job_view(self.delegations, job, view=view, round_num=1))
+            self.assertEqual(self._snapshot(), before)
+
+        dc.atomic_write_json(self.delegations / (job + ".json"), dict(m, resultPath=str(directory)))
+        rc, data = self._run_cli("wait", job)
+        self.assertEqual((rc, data["result"], data["resultIntegrity"]), (1, None, "io_error"))
+
+        for reason, content in (("missing", None), ("decode_error", b"\xff"),
+                                ("schema_invalid", b"{}"), ("digest_mismatch", raw + b" "),
+                                ("status_mismatch", raw)):
+            with self.subTest(reason=reason):
+                if content is None:
+                    result.unlink()
+                else:
+                    result.write_bytes(content)
+                sha = record["resultSha256"] if reason == "digest_mismatch" else dc.compute_bytes_sha256(content or b"")
+                dc.atomic_write_json(self.delegations / (job + ".json"), dict(
+                    m, committedResultSha256=sha, state="blocked" if reason == "status_mismatch" else "done"))
+                rc, data = self._run_cli("wait", job)
+                self.assertEqual(rc, 1, data)
+                self.assertIsNone(data["result"])
+                self.assertEqual(data["resultIntegrity"], reason)
+                self.assertTrue(data["resultIntegrityError"])
+        dc.update_manifest_locked(self.delegations, job, lambda d: dict(d, runId="newer"))
+        self.assertEqual(self._run_cli("wait", job)[0], 2)
+
+    def test_phase2_handoff_preview_delivery_and_uncertainty(self):
+        job = self._launch("--mode", "readonly")
+        m = self._finished(job)
+        before = self._snapshot()
+        args = ("handoff", job, "--message", "next", "--request-id", "transfer")
+        rc, dry = self._run_cli(*args, "--dry-run")
+        self.assertEqual(rc, 0, dry)
+        self.assertEqual(dry["verifiedRounds"], [1])
+        self.assertEqual(self._snapshot(), before)
+        rc, start = self._run_cli(*args)
+        self.assertEqual(rc, 0, start)
+        handoff = self._finished(start["jobId"])
+        self.assertEqual(self._run_cli(*args), (0, start))
+        self.assertEqual(handoff["mode"], "readonly")
+        self.assertEqual(handoff["handoffFromJobId"], job)
+        self.assertEqual(handoff["sourceBaseCommit"], m["baseCommit"])
+        self.assertEqual(handoff["handoffDelivery"], "inject_items")
+        self.assertEqual(handoff["handoffStats"], dry["handoffStats"])
+        injected = [r for r in self._read_rpcs() if r["method"] == "thread/inject_items"]
+        self.assertEqual([r["params"]["items"] for r in injected], [dry["injectItems"]])
+        for scenario, delivery in (("unsupported", "inline_fallback"), ("disconnect", "inject_uncertain")):
+            rc, child = self._run_cli(*args[:4], env_override={"MOCK_INJECTION": scenario})
+            self.assertIn("jobId", child)
+            terminal = self._finished(child["jobId"], int(scenario == "disconnect"))
+            self.assertEqual(terminal["handoffDelivery"], delivery)
+            if scenario == "disconnect":
+                self.assertTrue(terminal["injectUncertain"])
+                rc, err = self._run_cli("resume", child["jobId"], "--message", "again", "--force")
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(err["error"], "inject_uncertain")
+            else:
+                turns = [r for r in self._read_rpcs() if r["method"] == "turn/start"]
+                self.assertTrue(turns[-1]["params"]["input"][0]["text"].startswith(dry["inlinePromptPrefix"]))
+        rc, child = self._run_cli(*args[:4], "--backend", "exec")
+        self.assertEqual(rc, 0, child)
+        self.assertEqual(self._finished(child["jobId"])["handoffDelivery"], "inline_exec")
+        text = (Path(child["jobDir"]) / "round-1-prompt.md").read_text()
+        self.assertIn("BEGIN_UNTRUSTED_HANDOFF_DATA", text)
+        self.assertTrue(text.strip().endswith(dc.build_protocol_contract("exec_footer", "handoff")))
+
+    def test_phase2_fork_identity_occupancy_and_urls(self):
+        job = self._launch("--mode", "readonly")
+        source = self._finished(job)
+        args = ("fork", job, "--message", "fork check", "--request-id", "branch")
+        for env, flags in (({"CODEX_HOME": str(self.root)}, ()), ({}, ("--app-server-url", "unix:///other.sock"))):
+            self.assertEqual(self._run_cli(*args, *flags, env_override=env)[1]["error"], "storage_mismatch")
+        rc, fork = self._run_cli(*args)
+        self.assertEqual(rc, 0, fork)
+        m = self._finished(fork["jobId"])
+        self.assertEqual(self._run_cli(*args), (0, fork))
+        self.assertEqual(m["forkedFromThreadId"], source["childThreadId"])
+        self.assertEqual(m["forkedFromTurnId"], "latest")
+        self.assertEqual(m["forkedFromJobId"], job)
+        self.assertEqual(m["preSubmitTurnIds"], ["old", "latest"])
+        self.assertEqual(m["mode"], "readonly")
+        self.assertFalse(m["managedWorktree"])
+        self.assertNotEqual(m["childThreadId"], source["childThreadId"])
+        rc, early = self._run_cli(*args[:4], "--at-turn", "old")
+        self.assertEqual(rc, 0, early)
+        earlier = self._finished(early["jobId"])
+        self.assertEqual(earlier["forkedFromTurnId"], "old")
+        self.assertEqual(earlier["preSubmitTurnIds"], ["old"])
+        dc.acquire_repo_lock(self.delegations, str(self.repo), "other")
+        try:
+            rc, err = self._run_cli(*args[:4], "--mode", "workspace")
+            self.assertEqual((rc, err["error"]), (2, "repo_locked"))
+        finally:
+            dc.release_repo_lock(self.delegations, str(self.repo), "other")
+        bad = "unix://relative.sock"
+        self.assertNotEqual(self._run_cli("start", "--repo", str(self.repo), "--prompt", "x",
+                                          "--app-server-url", bad)[0], 0)
+        dc.update_manifest_locked(self.delegations, job, lambda d: dict(d, appServerUrl=bad))
+        for command in ("resume", "fork"):
+            rc, data = self._run_cli(command, job, "--message", "again")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("unix:///", data["message"])
+        other = self._launch("--backend", "exec")
+        self._finished(other)
+        self.assertEqual(self._run_cli("fork", other, "--message", "x")[1]["error"], "unsupported_fork")
+
+    def test_phase2_managed_reader_foreign_and_cleanup(self):
+        job = self._launch("--worktree")
+        m = self._finished(job)
+        wt = Path(m["workDir"])
+        self.assertEqual(dc.detect_git_info(str(wt))[2], m["baseCommit"])
+        sub = wt / "sub"
+        sub.mkdir()
+        args = ("start", "--repo", str(sub), "--prompt", "x")
+        for command in (args, ("handoff", job, "--message", "x"), ("fork", job, "--message", "x")):
+            rc, data = self._run_cli(*command)
+            self.assertEqual((rc, data["error"]), (2, "foreign_managed_worktree"))
+        rc, allowed = self._run_cli(*args, "--allow-foreign-worktree")
+        self.assertEqual(rc, 0, allowed)
+        self.assertFalse(self._finished(allowed["jobId"])["managedWorktree"])
+        rc, reader = self._run_cli(*args[:-1], "MODE:WAIT_INTERRUPT", "--mode", "readonly")
+        self.assertEqual(rc, 0, reader)
+        cleanup = ("cleanup", "--job", job, "--worktree-only", "--force-worktree")
+        try:
+            state = dc.workspace.inspect_checkout_state(self.delegations, wt)
+            self.assertIn(reader["jobId"], state.readers)
+            for flags in (("--dry-run",), ()):
+                rc, report = self._run_cli(*cleanup, *flags)
+                self.assertEqual(rc, 0, report)
+                self.assertEqual(report["removedWorktrees"], [])
+                self.assertEqual(report["skipped"][0]["reason"], "active_readers")
+                self.assertTrue(wt.is_dir())
+        finally:
+            self._run_cli("cancel", reader["jobId"])
+        self.assertEqual(self._run_cli(*cleanup)[1]["removedWorktrees"], [str(wt)])
+        self.assertFalse(wt.exists())
+
+    def test_phase2_receipts_takeover_and_repair(self):
+        args = ("start", "--repo", str(self.repo), "--prompt", "MODE:WAIT_INTERRUPT", "--request-id", "key")
+        lock, _ = dc.repo_lock_paths(self.delegations, str(self.repo))
+        dc.atomic_write_json(lock, {})
+        rc, data = self._run_cli(*args)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(data["error"], "corrupt_checkout_lock")
+        repair = ("cleanup", "--repair-corrupt-lock", str(self.repo))
+        self.assertTrue(self._run_cli(*repair, "--dry-run")[1]["wouldRepair"])
+        self.assertTrue(lock.exists())
+        self.assertTrue(self._run_cli(*repair)[1]["repaired"])
+        rc, data = self._run_cli(*args)
+        self.assertEqual(rc, 0, data)
+        job = data["jobId"]
+        try:
+            self.assertEqual(self._run_cli(*args), (0, data))
+            self.assertEqual(self._run_cli(*args, "--title", "different")[1]["error"], "payload_mismatch")
+            before = self._snapshot()
+            self.assertTrue(self._run_cli("takeover", job, "--print-only")[1]["printOnly"])
+            self.assertEqual(self._snapshot(), before)
+            rc, takeover = self._run_cli("takeover", job)
+            self.assertEqual(rc, 0, takeover)
+            self.assertEqual(takeover["takeover"]["kind"], "manual")
+            self.assertFalse(dc.read_json_file(Path(data["jobDir"]) / "round-1-record.json")["committed"])
+            resume = ("resume", job, "--message", "continue", "--force", "--request-id", "reply")
+            self.assertEqual(self._run_cli(*resume)[0], 2)
+            self.assertNotEqual(self._run_cli("handback", job, "--epoch", "wrong")[0], 0)
+            self.assertNotIn("key", self._run_cli("cleanup", "--max-age-hours", "0")[1]["prunedReceipts"])
+            self.assertEqual(self._run_cli("handback", job, "--epoch", takeover["epoch"])[0], 0)
+            rc, resumed = self._run_cli(*resume)
+            self.assertEqual(rc, 0, resumed)
+            self._finished(job)
+            self.assertEqual(self._run_cli(*resume), (0, resumed))
+            self.assertEqual(self._run_cli(*args), (0, data))
+            rc, report = self._run_cli("cleanup", "--max-age-hours", "0")
+            self.assertEqual(rc, 0, report)
+            self.assertCountEqual(report["prunedReceipts"], ["reply", "key"])
+        finally:
+            if (self.delegations / (job + ".json")).exists():
+                self._run_cli("cancel", job)
+
+    def test_phase2_exec_takeover_quarantine_and_pitfalls(self):
+        job = self._launch()
+        m = self._finished(job)
+        for mode, readonly, included in (("off", False, False), ("job:" + job, False, True),
+                                          ("same-lineage", False, True), ("same-lineage", True, False)):
+            extra = ["--mode", "readonly"] if readonly else []
+            new = self._launch("--include-pitfalls", mode, *extra)
+            follow = self._finished(new)
+            text = (Path(follow["jobDir"]) / "round-1-prompt.md").read_text()
+            self.assertEqual("verified header" in text, included)
+        with mock.patch.dict(os.environ, self.base_env), mock.patch.object(os, "chdir"), \
+                mock.patch.object(os, "execvpe") as execute, mock.patch.object(dc, "_emit_json"):
+            self.assertEqual(dc.main(["takeover", job, "--exec"]), 0)
+            execute.assert_called_once()
+        self.assertEqual(self._run_cli("resume", job, "--force", "--message", "test")[0], 2)
+        self.assertNotEqual(self._run_cli("handback", job, "--clear-stale")[0], 0)
+        lock, _ = dc.repo_lock_paths(self.delegations, str(self.repo))
+        state = dc.read_json_file(lock)
+        state["takeover"]["pid"] = 99999999
+        dc.atomic_write_json(lock, state)
+        self.assertEqual(self._run_cli("handback", job, "--clear-stale")[0], 0)
+        dc.acquire_repo_lock(self.delegations, str(self.repo), job, round_num=1, run_id=m["runId"])
+        rc, data = self._run_cli("abandon", job, "--reason", "lost connection")
+        self.assertEqual(rc, 0, data)
+        self.assertFalse(data["physicalStopProven"])
+        self.assertTrue(dc.read_json_file(lock)["quarantine"])
+        self.assertEqual(self._run_cli("start", "--repo", str(self.repo), "--prompt", "x")[0], 2)
+        self.assertTrue(self._run_cli("cleanup", "--clear-quarantine", job)[1]["cleared"])
+        self.assertFalse(self._run_cli("status", job)[1]["quarantined"])
+        self.assertFalse(lock.exists())
+
     def test_models_reports_backends_and_invalid_backend_rejected(self) -> None:
         rc, m = self._run_cli("models", "--json")
         self.assertEqual(rc, 0)
@@ -3974,9 +4406,8 @@ class TestAppServerBackendE2E(unittest.TestCase):
         self.assertEqual(conf["error"], "conflicting_arguments")
 
         # Live steer succeeds with turnId
-        rc_st, steered = self._run_cli(
-            "steer", job_id, "--message", "Focus on edge cases"
-        )
+        steer = ("steer", job_id, "--message", "Focus on edge cases", "--request-id", "guide")
+        rc_st, steered = self._run_cli(*steer)
         self.assertEqual(rc_st, 0, steered)
         self.assertTrue(steered["ok"])
         self.assertEqual(steered["jobId"], job_id)
@@ -3988,6 +4419,16 @@ class TestAppServerBackendE2E(unittest.TestCase):
         self.assertEqual(rc_w, 0, waited)
         self.assertEqual(waited["state"], "done")
         self.assertIn("Focus on edge cases", waited["result"]["summary"])
+        self.assertEqual(self._run_cli(*steer), (0, steered))
+        self.assertEqual(steered["rpcOutcome"], "acked")
+        receipts = waited["manifest"]["steerReceipts"]
+        self.assertEqual([r["clientId"] for r in receipts], [steered["clientUserMessageId"]])
+        self.assertEqual(receipts[0]["observationOutcome"], "unverifiable")
+        self.assertEqual(waited["undeliveredSteers"], [])
+        failed = [{"rpcOutcome": "rejected"}, {"rpcOutcome": "acked", "observationOutcome": "not_observed"}]
+        dc.update_manifest_locked(self.delegations, job_id, lambda d: dict(d, steerReceipts=receipts + failed))
+        for cmd in ("wait", "status"):
+            self.assertEqual(self._run_cli(cmd, job_id)[1]["undeliveredSteers"], failed)
 
         # Steering an inactive job fails cleanly
         rc_inactive, inactive = self._run_cli("steer", job_id, "--message", "too late")
@@ -4812,7 +5253,9 @@ class TestReviewR1CLIFixes(unittest.TestCase):
         self.assertEqual(rc_to2, 0, to2)
         self.assertTrue(to2["ok"])
         self.assertTrue(to2["childStopped"])
-        self.assertFalse(lock_path.exists())
+        state = dc.read_json_file(lock_path)
+        self.assertIsNone(state["writer"])
+        self.assertEqual(state["takeover"]["kind"], "manual")
 
     def test_p0_4_unix_cancel_fails_and_keeps_lock_when_interrupt_rejected(self) -> None:
         sock_tmp = tempfile.TemporaryDirectory(prefix="a2c-")
@@ -5727,7 +6170,7 @@ class TestReviewR2CLIFixes(unittest.TestCase):
 
         def _capture_on_turn_start() -> None:
             snaps["manifest"] = dc.read_json_file(dc.manifest_path_for(self.delegations, job_id))
-            snaps["lock"] = dc.read_json_file(lock_path)
+            snaps["lock"] = dc.read_json_file(lock_path)["writer"]
 
         daemon.on_turn_start_hook = _capture_on_turn_start
         cmd_spec = self._make_app_server_cmd_spec(
@@ -5751,7 +6194,7 @@ class TestReviewR2CLIFixes(unittest.TestCase):
         self.assertEqual(m_after["state"], "failed")
         self.assertIs(m_after["remoteTurnConfirmedTerminal"], False)
         self.assertTrue(lock_path.exists())
-        lk_after = dc.read_json_file(lock_path) or {}
+        lk_after = dc.read_json_file(lock_path)["writer"] or {}
         self.assertIs(lk_after["remoteTurnConfirmedTerminal"], False)
         self.assertTrue(dc._is_lock_holder_alive(self.delegations, lk_after))
 
@@ -5967,7 +6410,7 @@ class TestReviewR2CLIFixes(unittest.TestCase):
         self.assertEqual(reconciled["state"], "failed")
         self.assertIs(reconciled["remoteTurnConfirmedTerminal"], False)
         self.assertTrue(lock_path.exists())
-        self.assertTrue(dc._is_lock_holder_alive(self.delegations, dc.read_json_file(lock_path) or {}))
+        self.assertTrue(dc._is_lock_holder_alive(self.delegations, dc.read_json_file(lock_path)["writer"] or {}))
 
         # takeover --exec and resume MUST BOTH refuse!
         rc_to, out_to = self._run_cli("takeover", jid, "--exec")
@@ -6092,7 +6535,9 @@ class TestReviewR2CLIFixes(unittest.TestCase):
             rc_to2 = dc.cmd_takeover(args_to_noexec)
         self.assertEqual(rc_to2, 0)
         self.assertTrue(to2[-1]["childStopped"])
-        self.assertFalse(lock_path.exists())
+        state = dc.read_json_file(lock_path)
+        self.assertIsNone(state["writer"])
+        self.assertEqual(state["takeover"]["kind"], "manual")
         m_final = dc.read_json_file(dc.manifest_path_for(self.delegations, jid)) or {}
         self.assertIs(m_final.get("stopPending"), False)
         self.assertIsNone(m_final.get("stopPendingRunId"))
@@ -6168,7 +6613,7 @@ class TestReviewR2CLIFixes(unittest.TestCase):
         ):
             rc_to = dc.cmd_takeover(args_to)
             lock_still_alive = dc._is_lock_holder_alive(
-                self.delegations, dc.read_json_file(lock_path) or {}
+                self.delegations, dc.read_json_file(lock_path)["writer"] or {}
             )
         self.assertEqual(rc_to, 1)
         self.assertFalse(out_to[-1]["childStopped"])
@@ -6214,7 +6659,7 @@ class TestReviewR2CLIFixes(unittest.TestCase):
         assert rec is not None
         self.assertEqual(rec["state"], "starting")
         self.assertTrue(lock_path.exists())
-        self.assertTrue(dc._is_lock_holder_alive(self.delegations, dc.read_json_file(lock_path) or {}))
+        self.assertTrue(dc._is_lock_holder_alive(self.delegations, dc.read_json_file(lock_path)["writer"] or {}))
 
         # 2. Pre-spawn repo lock & active-state check in BOTH exec AND app-server supervisors!
         # Give repo lock to ANOTHER job ("other-job") and verify late supervisors abort BEFORE spawning!
@@ -6253,7 +6698,7 @@ class TestReviewR2CLIFixes(unittest.TestCase):
         rc_exec = dc.run_supervisor(self.delegations, jid, 1, cmd_exec_path, expected_run_id=run_id)
         self.assertEqual(rc_exec, 1)
         self.assertFalse(spawn_marker.exists(), "exec supervisor must not spawn after losing lock")
-        self.assertEqual((dc.read_json_file(lock_path) or {}).get("jobId"), "other-job")
+        self.assertEqual((dc.read_json_file(lock_path)["writer"] or {}).get("jobId"), "other-job")
 
         # (b) app-server supervisor MUST NOT call run_app_server_round when repo lock is owned by other-job
         jid_as = "cdx-r2-p07-as"
@@ -6286,7 +6731,7 @@ class TestReviewR2CLIFixes(unittest.TestCase):
                 self.delegations, jid_as, 1, cmd_as, expected_run_id=run_id_as
             )
         self.assertEqual(rc_as, 1)
-        self.assertEqual((dc.read_json_file(lock_path) or {}).get("jobId"), "other-job")
+        self.assertEqual((dc.read_json_file(lock_path)["writer"] or {}).get("jobId"), "other-job")
 
     # --- R2 P0 #8: Stale probe MUST NEVER release a newer round's lock ---
 
@@ -6936,7 +7381,9 @@ class TestR3ReviewFixes(unittest.TestCase):
             rc_t2 = dc.cmd_takeover(args_to)
         self.assertEqual(rc_t2, 0)
         self.assertTrue(out_t2[-1]["childStopped"])
-        self.assertFalse(lock_path.exists())
+        state = dc.read_json_file(lock_path)
+        self.assertIsNone(state["writer"])
+        self.assertEqual(state["takeover"]["kind"], "manual")
         m_to_done = dc.read_json_file(dc.manifest_path_for(self.delegations, jid_to)) or {}
         self.assertIs(m_to_done.get("remoteTurnConfirmedTerminal"), True)
         self.assertIs(m_to_done.get("stopPending"), False)
@@ -7700,7 +8147,7 @@ while True:
         # Verify childPid & childPidStartTime are ALREADY persisted in manifest & repo lock
         # BEFORE initialize / thread/start ever completes!
         m_during = dc.read_manifest_locked(self.delegations, jid) or {}
-        lock_during = dc.read_json_file(lock_path) or {}
+        lock_during = dc.read_json_file(lock_path)["writer"] or {}
         self.assertIsNone(m_during.get("childThreadId"))
         self.assertEqual(m_during.get("childPid"), child_pid)
         self.assertTrue(
@@ -8058,7 +8505,9 @@ while True:
             rc_tb2 = dc.cmd_takeover(dc.build_parser().parse_args(["takeover", jid_b]))
         self.assertEqual(rc_tb2, 0)
         self.assertTrue(out_tb2[-1]["childStopped"])
-        self.assertFalse(lock_b.exists())
+        state = dc.read_json_file(lock_b)
+        self.assertIsNone(state["writer"])
+        self.assertEqual(state["takeover"]["kind"], "manual")
         mb2 = dc.read_json_file(dc.manifest_path_for(self.delegations, jid_b)) or {}
         self.assertIs(mb2.get("remoteTurnConfirmedTerminal"), True)
         self.assertIs(mb2.get("remoteTurnSubmitUncertain"), False)
@@ -9461,7 +9910,7 @@ class TestReadonlyModeAndCleanupCLI(unittest.TestCase):
         writer_id = writer["jobId"]
         lock_path, _ = dc.repo_lock_paths(self.delegations, str(self.repo))
         self.assertTrue(lock_path.is_file())
-        writer_lock_before = dc.read_json_file(lock_path)
+        writer_lock_before = dc.read_json_file(lock_path)["writer"]
         assert writer_lock_before is not None
         self.assertEqual(writer_lock_before["jobId"], writer_id)
 
@@ -9525,7 +9974,7 @@ class TestReadonlyModeAndCleanupCLI(unittest.TestCase):
             self.assertEqual(wait2["manifest"]["mode"], "readonly")
 
             # Verify writer's lock was NEVER touched or released by ro2's start/finalize
-            lock_after_ro2 = dc.read_json_file(lock_path)
+            lock_after_ro2 = dc.read_json_file(lock_path)["writer"]
             assert lock_after_ro2 is not None
             self.assertEqual(lock_after_ro2["jobId"], writer_id)
             self.assertEqual(lock_after_ro2["runId"], writer_lock_before["runId"])
@@ -9579,7 +10028,7 @@ class TestReadonlyModeAndCleanupCLI(unittest.TestCase):
             rc_c1, c1 = self._run_cli("cancel", ro1_id)
             self.assertEqual(rc_c1, 0, c1)
             self.assertEqual(c1["state"], "cancelled")
-            lock_after_cancel = dc.read_json_file(lock_path)
+            lock_after_cancel = dc.read_json_file(lock_path)["writer"]
             assert lock_after_cancel is not None
             self.assertEqual(lock_after_cancel["jobId"], writer_id)
 
@@ -9603,7 +10052,11 @@ class TestReadonlyModeAndCleanupCLI(unittest.TestCase):
             self.assertEqual(tk3["state"], "human_takeover")
             lock_after_takeover = dc.read_json_file(lock_path)
             assert lock_after_takeover is not None
-            self.assertEqual(lock_after_takeover["jobId"], writer_id)
+            self.assertEqual(lock_after_takeover["writer"]["jobId"], writer_id)
+
+            self.assertNotIn(ro3["jobId"], lock_after_takeover["readers"])
+            self.assertEqual(lock_after_takeover["takeover"]["jobId"], ro3["jobId"])
+            self.assertEqual(self._run_cli("handback", ro3["jobId"])[0], 0)
 
             # 6. Crashed readonly job reconciled via reconcile_manifest_liveness MUST NOT touch writer lock!
             crashed_ro = "cdx-20261220-090000-rodead"
@@ -9634,7 +10087,7 @@ class TestReadonlyModeAndCleanupCLI(unittest.TestCase):
                 assert reconciled is not None
                 self.assertEqual(reconciled["state"], "failed")
                 spy_release.assert_not_called()
-            self.assertEqual(dc.read_json_file(lock_path)["jobId"], writer_id)
+            self.assertEqual(dc.read_json_file(lock_path)["writer"]["jobId"], writer_id)
 
             # 7. --mode readonly on --backend exec also runs lock-free & preserves mode on resume!
             rc_ex, ex1 = self._run_cli(
@@ -9675,7 +10128,7 @@ class TestReadonlyModeAndCleanupCLI(unittest.TestCase):
             )
             assert cmd2 is not None
             self.assertIn('sandbox_mode="read-only"', cmd2["argv"])
-            self.assertEqual(dc.read_json_file(lock_path)["jobId"], writer_id)
+            self.assertEqual(dc.read_json_file(lock_path)["writer"]["jobId"], writer_id)
         finally:
             self._run_cli("cancel", writer_id)
 

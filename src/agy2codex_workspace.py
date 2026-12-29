@@ -12,6 +12,7 @@ import os
 import shutil
 import stat
 import subprocess
+import threading
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -217,12 +218,37 @@ class _Checkout:
         return updated
 
 
+_scope = threading.local()
+
+
+@contextmanager
+def checkout_flock(delegations_dir: Path, checkout_path: PathArg) -> Iterator[None]:
+    """Allow transitions inside a checkout -> manifest critical section.
+
+    Reopening a flock even in the same process can deadlock. Reuse only the
+    identical checkout pair in the same thread, never a different checkout.
+    """
+    paths = _Checkout.for_path(delegations_dir, checkout_path).flocks
+    held = getattr(_scope, "paths", None)
+    if held is not None:
+        if held != paths:
+            raise CheckoutStateError("Cannot nest a different checkout")
+        yield
+        return
+    with acquire_ordered_flocks(paths):
+        _scope.paths = paths
+        try:
+            yield
+        finally:
+            del _scope.paths
+
+
 @contextmanager
 def _transaction(
     delegations_dir: Path, checkout_path: PathArg,
 ) -> Iterator[Tuple[_Checkout, CheckoutState]]:
     checkout = _Checkout.for_path(delegations_dir, checkout_path)
-    with acquire_ordered_flocks(checkout.flocks):
+    with checkout_flock(delegations_dir, checkout_path):
         state = checkout.read() or CheckoutState(checkout_realpath=checkout.realpath)
         yield checkout, state
 
@@ -231,7 +257,7 @@ def inspect_checkout_state(
     delegations_dir: Path, checkout_path: PathArg, *, locked: bool = False,
 ) -> Optional[CheckoutState]:
     checkout = _Checkout.for_path(delegations_dir, checkout_path)
-    with acquire_ordered_flocks(checkout.flocks) if locked else nullcontext():
+    with checkout_flock(delegations_dir, checkout_path) if locked else nullcontext():
         return checkout.read()
 
 
@@ -402,6 +428,7 @@ def transition_writer_to_takeover(
     kind: Literal["manual", "exec"], epoch: str, pid: Optional[int] = None,
     pid_start_time: Optional[str] = None, expected_round: Optional[int] = None,
     expected_run_id: Optional[str] = None, liveness_checker: LivenessChecker = None,
+    readonly: bool = False,
 ) -> CheckoutState:
     with _transaction(delegations_dir, checkout_path) as (checkout, state):
         _check_write_access(state, liveness_checker)
@@ -409,10 +436,10 @@ def transition_writer_to_takeover(
         if writer and writer.job_id == job_id:
             if not _matches(writer, job_id, expected_round, expected_run_id):
                 raise TakeoverStateError(checkout.realpath, "writer_mismatch", job_id, state.takeover)
-        elif writer and not _dead(writer, liveness_checker):
+        elif writer and not readonly and not _dead(writer, liveness_checker):
             raise CheckoutBusyError(checkout.realpath, "active_writer", writer.job_id, state)
         holder = TakeoverHolder(kind, job_id, epoch, pid, pid_start_time, acquired_at=now_iso())
-        return checkout.commit(state, writer=None, takeover=holder)
+        return checkout.commit(state, writer=writer if readonly else None, takeover=holder)
 
 
 def handback_takeover(

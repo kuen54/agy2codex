@@ -23,7 +23,7 @@
 ┌──────────────────────────────┐       atomic JSON writes (flock + fsync + os.replace)
 │  Detached Supervisor         ├────────────────────────► ~/.gemini/antigravity-cli/
 │  (agy2codex.py _supervise)   │                            delegations/<jobId>.json
-└──────┬───────────────────┬───┘                            delegations/locks/<hash>.lock
+└──────┬───────────────────┬───┘                            delegations/locks/<hash>.json
        │ scrubbed env      │ scrubbed env                   delegations/worktrees/<jobId>/
        ▼ (exec backend)    ▼ (app-server v2 backend)        delegations/jobs/<jobId>/...
 ┌────────────────────┐  ┌────────────────────────────────┐
@@ -47,13 +47,16 @@ All standard Antigravity surfaces (`~/.gemini/antigravity`, `~/.gemini/antigravi
 ├── <jobId>.json                      # Delegation Manifest v1 (atomic snapshot)
 ├── locks/
 │   ├── job-<jobId>.flock             # Per-job flock serializing manifest RMW updates (kept outside jobs/<jobId>/ so cleanup never deletes a live job's mutex)
-│   ├── <sha256(repoRoot)[:16]>.lock
-│   └── <sha256(repoRoot)[:16]>.lock.flock
+│   ├── <sha256(checkoutRealpath)[:16]>.json
+│   └── <sha256(checkoutRealpath)[:16]>.flock
+├── receipts/                         # Idempotency receipts
 ├── worktrees/
 │   └── <jobId>/                      # Managed detached Git worktree (app-server --worktree)
 └── jobs/
     └── <jobId>/
-        ├── result.schema.json        # Copy of 4-status JSON schema passed to Codex
+        ├── result.schema.json        # Full v2 schema for local validation
+        ├── result.wire.schema.json   # Constraint-stripped schema sent to Codex
+        ├── round-<N>-record.json     # Immutable commit or non-commit evidence
         ├── supervisor.log            # Detached supervisor stderr
         ├── control-<runId>.sock      # Unique per-round 0600 AF_UNIX IPC socket (app-server, <= 96B; else /tmp fallback)
         ├── events.jsonl              # Cumulative exec-compatible JSONL event log across rounds
@@ -76,8 +79,8 @@ Override the store location with `AGY2CODEX_DIR` (legacy fallback: `DELEGATE_COD
 
 ### `exec` Backend (Fallback)
 - Runs `codex exec` / `codex exec resume` without `--ephemeral` using `--json`, `--output-schema`, and `-o <round-N-result.json>`.
-- Permission mode mapping: `--mode yolo` (default) passes `--dangerously-bypass-approvals-and-sandbox`; `--mode workspace` passes `-c approval_policy="never" --sandbox workspace-write`; `--mode readonly` passes `-c approval_policy="never" --sandbox read-only` on `start` (and `-c approval_policy="never" -c sandbox_mode="read-only"` on `exec resume`), skips the repo single-writer lock, and is preserved across `resume`.
-- Quality-first execution footers (`PROTOCOL_EXECUTION_DISCIPLINE`) are appended to both `start` and `resume` prompts to prioritize thorough context reading and edge-case verification while keeping lossless tool latency (`yield_time_ms` `60000`–`120000` instead of tight `poll()` loops, and not spinning on broken throwaway `/tmp` scripts).
+- Permission mode mapping: `--mode yolo` (default) passes `--dangerously-bypass-approvals-and-sandbox`; `--mode workspace` passes `-c approval_policy="never" --sandbox workspace-write`; `--mode readonly` passes `-c approval_policy="never" --sandbox read-only` on `start` (and `-c approval_policy="never" -c sandbox_mode="read-only"` on `exec resume`), registers a reader, and is preserved across `resume`.
+- `build_protocol_contract(surface, round_kind)` supplies the exec footer, app-server developer instructions and two-line user footer for start, resume, handoff and fork.
 - `AGY2CODEX_DEFAULT_EFFORT` (legacy fallback `DELEGATE_CODEX_DEFAULT_EFFORT`) overrides the default reasoning effort (`low|medium|high|xhigh|max|ultra|config|inherit`); when unset, inherits `~/.codex/config.toml`.
 
 ### `app-server` v2 Backend (Default, `src/app_server_backend.py`)
@@ -86,8 +89,8 @@ Override the store location with `AGY2CODEX_DIR` (legacy fallback: `DELEGATE_COD
   - `unix:///path/to/socket` (`--app-server-url`, `app-server`-only): connects to an existing shared `codex app-server` daemon and records the custom URL in `manifest.appServerUrl`.
 - **Lifecycle**:
   1. `initialize` (`clientInfo: {name: "agy2codex", version: "2.0.0"}`, `capabilities: {experimentalApi: true}`) + `initialized` notification.
-  2. `thread/start` (round 1, `ephemeral: false`) or `thread/resume` (round 2+, reusing `childThreadId`), forwarding `developerInstructions` (`PROTOCOL_DEVELOPER_INSTRUCTIONS`) to anchor role boundaries, output quality first (thorough reading & edge-case verification over rushing), and lossless tool latency (`yield_time_ms` `60000`–`120000`, avoiding broken `/tmp` spin loops) at developer priority. On `thread/resume`, transient thread-store active-writer conflicts (`-32600: ... already has an active writer`) are retried with short bounded backoff (~4.2s total, aborting immediately on external stop) and report an actionable diagnostic if another Codex process still holds the writer lock.
-  3. `turn/start` passing `input` (text + `localImage` items), `cwd`, `model`, `effort`, `serviceTier`, `approvalPolicy`, `sandboxPolicy`, `outputSchema` (`src/result.schema.json`), and optional `disabledPluginIds` (from repeatable `--disable-plugin <pluginId>`, or explicit `[]` via `--clear-disabled-plugins`; both `app-server`-only, blank/whitespace IDs rejected). Permission modes map cleanly via `map_mode_to_policies`: `--mode yolo` (`danger-full-access` + `approvalPolicy="never"`), `--mode workspace` (`workspace-write` + `approvalPolicy="never"`), and `--mode readonly` (`sandbox: "read-only"` on `thread/start` & `thread/resume`, `sandboxPolicy: {"type": "readOnly"}` on `turn/start`, and `approvalPolicy="never"`, skipping the repo single-writer lock and preserved across `resume`). Forwarding `disabledPluginIds` persists the disabled-plugin preference on the thread, **but per Codex `app-server` v2 schema (`ThreadResumeResponse`), the server may not currently filter all plugin capabilities based on this list alone — treat it as a persisted preference rather than a guaranteed hard capability isolation boundary**.
+  2. `thread/start` (round 1, `ephemeral: false`) or `thread/resume` (round 2+, reusing `childThreadId`), forwarding `developerInstructions` (`app_server_developer` contract) to anchor role boundaries, output quality first (thorough reading & edge-case verification over rushing), and lossless tool latency (`yield_time_ms` `60000`–`120000`, avoiding broken `/tmp` spin loops) at developer priority. On `thread/resume`, transient thread-store active-writer conflicts (`-32600: ... already has an active writer`) are retried with short bounded backoff (~4.2s total, aborting immediately on external stop) and report an actionable diagnostic if another Codex process still holds the writer lock.
+  3. `turn/start` passing `input` (text + `localImage` items), `cwd`, `model`, `effort`, `serviceTier`, `approvalPolicy`, `sandboxPolicy`, `outputSchema` (wire schema), and optional `disabledPluginIds` (from repeatable `--disable-plugin <pluginId>`, or explicit `[]` via `--clear-disabled-plugins`; both `app-server`-only, blank/whitespace IDs rejected). Permission modes map cleanly via `map_mode_to_policies`: `--mode yolo` (`danger-full-access` + `approvalPolicy="never"`), `--mode workspace` (`workspace-write` + `approvalPolicy="never"`), and `--mode readonly` (`sandbox: "read-only"` on `thread/start` & `thread/resume`, `sandboxPolicy: {"type": "readOnly"}` on `turn/start`, and `approvalPolicy="never"`, registering a reader and preserved across `resume`). Forwarding `disabledPluginIds` persists the disabled-plugin preference on the thread, **but per Codex `app-server` v2 schema (`ThreadResumeResponse`), the server may not currently filter all plugin capabilities based on this list alone — treat it as a persisted preference rather than a guaranteed hard capability isolation boundary**.
 - **Non-blocking ServerRequest Handler**: Automatically answers bidirectional server requests so headless turns never deadlock:
   - `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` (and legacy `execCommandApproval` / `applyPatchApproval`): only `--mode yolo` auto-approves (`accept`); `--mode workspace` and `--mode readonly` **decline** escalated command and file-change approvals.
   - `item/permissions/requestApproval`: only `--mode yolo` grants requested permissions (`"turn"` scope); `--mode workspace` and `--mode readonly` **decline** escalated permission requests (returning empty permissions).
@@ -124,7 +127,7 @@ Every delegation job transitions through a well-defined finite state machine:
        │human_takeover│  │done│  │need│  │blocked/│  │cancelled│
        └──────┬───────┘  └──┬─┘  │_inp│  │ failed │  └─────────┘
               │             │    └──┬─┘  └────────┘
-              │ --force     │       │
+              │ handback    │       │
               │ only        └───────┴──► agy2codex resume ──► starting (round + 1)
               ▼
          (resumable only after explicit human handback)
@@ -138,15 +141,15 @@ Every delegation job transitions through a well-defined finite state machine:
   - For **local execution results** (`done`, `need_parent_input`, `blocked`, `failed`), a terminal state is **NEVER** published before process exit. Only after the child exits cleanly (and `runId` fence + `PROTECTED_EXTERNAL_STATES` pass under `locks/job-<jobId>.flock`) does the supervisor validate the payload strictly against `src/result.schema.json`, atomically write `result.json`, commit the terminal `state` with `phase: null` / `activeTurnId: null` / `controlSocketPath: null`, record `timings`, and release the fenced repo lock.
   - This eliminates premature lock reclamation, concurrent double-resume on the same rollout, `cleanup` races, and `git diff` reads while Codex is still exiting.
 - **External Stop Semantics (`cancel` / `takeover`)**:
-  - Unlike local execution results, **external stop commands (`cancel` / `takeover`)** intentionally write the protected terminal state (`cancelled` / `human_takeover`) immediately under `locks/job-<jobId>.flock` to fence against races before signaling the worker. They then stop the worker and verify `childStopped` before releasing the repo lock or launching `takeover --exec`; if stop is unconfirmed, the repo lock is kept and verification is required on retry.
-- **Liveness reconciliation**: `status`, `list`, `wait`, `watch`, and `resume` check `supervisorPid` and `childPid` liveness (allowing a brief startup grace window keyed off `lastEventAt` so Round 2+ resumes are never prematurely marked crashed). Dead active jobs are reconciled to `failed` and their repo lock is released.
+  - Fence the manifest before signalling. A verified stop allows cancellation to release occupancy or takeover to convert the reservation. Uncertainty preserves protection.
+- **Liveness reconciliation** checks supervisor and child identities with startup grace. An unconfirmed remote stop retains checkout protection.
 
 ### `agy2codex wait` / `watch` Exit Codes & Ergonomics
 
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Normal control-flow handoff: `done`, `need_parent_input`, or `human_takeover` |
-| `1` | `failed` (process crash, signal, transport error, missing/invalid result, or Codex reported `failed`) |
+| `1` | `failed`, or `wait` could not verify an expected committed result |
 | `2` | `blocked` (external blocker reported by Codex) |
 | `3` | `cancelled` |
 | `124` | Wait/watch timeout reached while job is still active (the job keeps running; re-run `wait` or `watch`) |
@@ -169,21 +172,21 @@ All manifest mutations go through `update_manifest_locked()`:
 
 Concurrent double-resume (including on `--worktree` jobs) is blocked atomically inside `_prep_resume` under `locks/job-<jobId>.flock`.
 
-### Repo-Scoped Single-Writer Lock (`locks/<hash>.lock`) & Lock-Free `--mode readonly`
-- Keyed by `sha256(os.path.realpath(repoRoot))[:16]`, serialized by `<hash>.lock.flock`.
-- Prevents two mutating non-worktree Codex jobs (`--mode yolo` / `--mode workspace`) from modifying the same Git working tree concurrently (`error: "repo_locked"`, exit code `2`, naming `blockingJobId`).
-- **Lock-free `--mode readonly`**: Jobs started with `--mode readonly` skip the repo single-writer lock across `start`, `resume`, `finalize`, `cancel`, `takeover`, and liveness reconciliation on both `exec` and `app-server`. Multiple concurrent read-only reviews/audits share the main checkout with **zero `--worktree` overhead** and zero write-lock contention, and a `readonly` job never touches or releases another writer's repo lock.
-- Stale-lock recovery: if the recorded holder manifest is terminal or all recorded PIDs (`supervisorPid`, `childPid`, `ownerPid`) are dead, a new job cleanly reclaims the lock and records `recoveredStaleFrom`.
-- Fenced PID updates and release: a round can only update or release a lock matching its `(jobId, round, runId)`.
+### Checkout occupancy and lock ordering
+- `agy2codex_workspace` keys state by canonical checkout. A transaction takes the sorted checkout flocks (including legacy `.lock.flock` during migration) before sorted manifest flocks. The legacy `.lock` is read and migrated under the same transaction.
+- A fenced `(jobId, round, runId)` writer can share a checkout with registered readonly readers. Managed worktree subpaths resolve to their owner’s checkout. `--allow-foreign-worktree` permits a foreign write subject to normal occupancy checks.
+- A deletion reservation excludes new entrants. Readers, a writer, takeover or quarantine block removal even under force. Dry runs inspect unlocked snapshots. A corrupt record blocks operations until `cleanup --repair-corrupt-lock <repo> [--dry-run]` can verify safety.
+- `abandon <jobId> [--reason ...]` records cancellation with `physicalStopProven: false` and quarantines the checkout. `cleanup --clear-quarantine <repo|jobId>` is an explicit operator action after independent verification.
+- Full cleanup unlinks the manifest before deleting the job directory. `partialFailures` reports incomplete deletions. Receipt expiry preserves active, stop-pending, takeover and quarantined jobs.
 
 ### Worktree Isolation (`--worktree`) & Targeted `cleanup`
-- **`exec --worktree`**: Skips the main repo lock, passes `--worktree` to `codex exec`, discovers the created worktree path from Codex's rollout JSONL (`session_meta.payload.cwd`, throttled to avoid full-tree scans), and updates `manifest.workDir` while preserving `manifest.repoRoot`.
-- **`app-server --worktree`**: Skips the main repo lock, creates a managed detached Git worktree via `git worktree add --detach` under `<delegations_dir>/worktrees/<jobId>`, and sets `workDir = <worktreePath>`, `isWorktree = true`, `managedWorktree = true`. The worktree is **preserved on `done`** so parent AGY can inspect `git diff` and verify/merge `manifest.workDir`.
+- `exec --worktree` registers the writer or reader when session metadata reveals the actual checkout.
+- `app-server --worktree` creates a detached worktree at the resolved `baseCommit` and verifies HEAD. `baseDirty` describes the source. The worktree is preserved for verification.
 - **Safe & targeted `agy2codex cleanup`**:
   - **Default (`agy2codex cleanup [--max-age-hours 24] [--dry-run]`)**: Remains 100% backwards-compatible and **non-forceful** — dirty worktrees containing uncommitted or untracked files, as well as detached-HEAD worktrees with unreferenced commits (not reachable from any branch or tag), are preserved along with their manifests so unique edits and commits are never lost.
   - **`--job <jobId>`** (repeatable, validated via `validate_job_id`): Targets specific finished job(s) immediately, **bypassing `--max-age-hours`**; missing IDs are reported in `notFoundJobs`.
-  - **`--worktree-only`**: Deletes ONLY the managed worktree(s) while keeping the job manifest, `jobs/<jobId>/` logs/results, and `repeatedFileEdits` history intact, and stamps additive `worktreeCleanedAt` ISO timestamp on the manifest (skipped under `--dry-run`). Without `--force-worktree`, targeted removal unregisters only the removed worktree cleanly and does **not** run repo-wide `git worktree prune`, keeping preserved sibling worktree refs (e.g., missing-dir detached commits) intact.
-  - **`--force-worktree`**: Explicit opt-in to delete dirty, locked, or detached-unreferenced managed worktrees (e.g., after parent audit/merge/verification, including untracked build caches) via `git worktree remove --force --force` with strictly bounded fallback removal, and runs repo-wide `git worktree prune` on affected parent repo(s) (resolving the parent Git common dir via `repoRoot` → `repoCommonDir` → `<workDir>/.git` `gitdir:`/`commondir` when an outer checkout was already deleted, or falling back safely when the parent `.git` repo no longer exists). During full cleanup (without `--job`), `--force-worktree` also removes orphan directories under `<delegations_dir>/worktrees/` that have no manifest and are not active (`--dry-run` reports `orphanWorktrees` read-only; `cmd_start` holds `locks/job-<jobId>.flock` across `create_managed_worktree` through initial manifest creation so orphan sweeps serialize cleanly against starting jobs). Additive `cleanup` JSON fields: `worktreeOnly`, `forceWorktree`, `targetJobs`, `notFoundJobs`, `orphanWorktrees`.
+  - `--worktree-only` keeps history and stamps `worktreeCleanedAt`. Repo-wide Git pruning requires `--prune-git` in this mode.
+  - `--force-worktree` permits discarding dirty or unreferenced work after verification. Forced full cleanup also prunes Git metadata and checks for orphaned worktrees.
   - **Active-job safety invariant**: `cleanup` **NEVER** deletes or force-removes symlinks or a worktree for an active (`starting`/`running`), live-PID, or remote-unconfirmed-stop job, even when `--job` and/or `--force-worktree` are specified.
 
 ---
@@ -197,9 +200,18 @@ Concurrent double-resume (including on `--worktree` jobs) is blocked atomically 
    - On `app-server` with an active `controlSocketPath`: send `{"cmd": "interrupt", "runId": ..., "expectedTurnId": ...}` (`turn/interrupt`) over the round's private `0600` control socket first and wait briefly (~2s) for clean exit.
    - Fall back to `SIGINT` (2.0s) → `SIGTERM` (1.0s) → `SIGKILL` (0.5s) if `childPid` is still alive, and wait briefly for the supervisor to observe `PROTECTED_EXTERNAL_STATES` and exit cleanly.
    - **Strict `childStopped` enforcement**: if stop cannot be confirmed (child is still alive after escalation, process identity is unconfirmed, or remote daemon turn stop is unconfirmed), the repo lock is retained, the command returns non-zero (`child_still_alive` / unconfirmed stop), `takeover --exec` refuses to `os.execvpe`, and retries must re-verify stop before releasing the lock or launching interactive takeover.
-3. **Lock Release & Interactive Handoff**: Once `childStopped` is confirmed, release the repo lock, sync `workDir`, and (for `takeover`) either emit JSON with `takeoverCommand` or (`--exec`) `os.execvpe` directly into `codex resume --all --include-non-interactive <childThreadId>` inside `workDir` with scrubbed environment variables. Interactive takeover is identical across both `exec` and `app-server` backends.
+3. **Conversion**. Under the checkout and job flocks, convert to a manual or exec holder with an epoch. `takeover --exec` replaces the client process with interactive Codex. `--print-only` is a lock-free preview.
 
-Attempting `agy2codex resume <jobId>` while `state == "human_takeover"` fails fast with `error: "human_takeover_active"` (exit code `2`) unless `--force` is explicitly provided after human handback.
+An active holder blocks even `resume --force`. `handback <jobId> [--epoch ID] [--clear-stale]` clears the holder after manual handback or confirmed exec exit.
+
+### Results, replay and context
+
+- New rounds require both v2 arrays (`discovered_invariants`, `tried_and_rejected`). Terminal transitions record commit status, SHA-256 when committed, turn, usage, compactions, baseline, diff and end time. `wait` checks a matching run’s bytes once for digest, UTF-8, JSON, schema and status. Integrity failures suppress the payload and exit 1. An unmatched run retains its state exit code. Historical v1 results remain unchanged.
+- `start|resume|steer|handoff|fork --request-id ID` checks a normalized payload hash before lifecycle locks. Pre-spawn validation failure aborts the reservation. Dispatch and completion are distinct phases. Replay returns cached JSON and exit code. Unknown, mismatched or damaged receipts prevent duplicate work.
+- Steering uses `clientUserMessageId`. Final `steerReceipts` distinguish RPC status and delivery. Only RPC failures and `not_observed` enter `undeliveredSteers`.
+- `read` projects summary, items, commands, diff or result without reconciliation. `handoff --dry-run` previews the bounded bundle without receipts. Live handoff injects history into a new thread or uses inline text for unsupported injection and exec. Uncertain injection blocks resume.
+- `fork [--at-turn ID]` requires the same app-server URL and canonical Codex home. Unix paths must be absolute. Full `preSubmitTurnIds` distinguish prior history from a new turn. Both derived jobs inherit mode by default and record lineage and independent checkout ownership.
+- `start` and `handoff` support scoped `--include-pitfalls off|job:<id>|same-lineage`, suppressed for readonly. App-server progress records `roundTokenUsage`, `contextWindowFillPct`, `lastInputFillPct` and `compactionCount`. At 75% fill or one compaction, `handoffRecommended` triggers a stderr note.
 
 ---
 
@@ -289,9 +301,9 @@ Every file at `~/.gemini/antigravity-cli/delegations/<jobId>.json` follows **Del
   - `workDir` vs `repoRoot`: Distinguishes isolated `--worktree` checkouts from the main repository root.
 - **Additive optional v1 fields**:
   - `backend` & `appServerUrl`: `backend` is `"app-server"` (default) or `"exec"`. `appServerUrl` is `null` for the default `stdio://` transport and is only populated when a custom endpoint (e.g., `unix:///path/to/socket`) is explicitly configured via `--app-server-url` (`app-server`-only).
-  - `mode`: Permission mode (`"yolo"`, `"workspace"`, or `"readonly"`), persisted across `resume` rounds (`"readonly"` uses read-only sandboxing and skips the repo single-writer lock on both backends).
+  - `mode`: Permission mode (`"yolo"`, `"workspace"`, or `"readonly"`), persisted across `resume` rounds (`"readonly"` uses read-only sandboxing and registers a reader on both backends).
   - `activeTurnId`: Active v2 turn ID while an `app-server` turn is running (`null` when idle or terminal); used for `turn/steer` and `turn/interrupt`.
-  - `phase`: Live execution phase (e.g., `"thinking"`, `"executing_command"`, `"editing_files"`, `"responding"`, or `"finalizing"` when the answer is received and the supervisor is draining/closing; cleared to `null` once terminal). For local execution results (`done` / `need_parent_input` / `blocked` / `failed`), terminal `state` is never published before process exit; external stop commands (`cancel` / `takeover`) write `cancelled` / `human_takeover` immediately to fence against races and verify `childStopped` before releasing the repo lock or launching `takeover --exec`.
+  - `phase`: Live execution phase (e.g., `"thinking"`, `"executing_command"`, `"editing_files"`, `"responding"`, or `"finalizing"` when the answer is received and the supervisor is draining/closing; cleared to `null` once terminal). For local execution results (`done` / `need_parent_input` / `blocked` / `failed`), terminal `state` is never published before process exit; external stop commands (`cancel` / `takeover`) write `cancelled` / `human_takeover` immediately to fence against races and verify `childStopped` before releasing or converting occupancy.
   - `runId`: Per-round fencing token (`r<round>-<hex10>`) preventing stale rounds from mutating newer manifests or locks.
   - `timings`: Per-round phase timestamps (`spawnedAt`, `firstEventAt`, `turnCompletedAt`, `stdoutEofAt` / `processExitedAt`, `finalizedAt`, plus `initializedAt` / `threadReadyAt` / `turnStartedAt` on `app-server`), also persisted in `round-<N>-timings.json`.
   - `disabledPluginIds`: Persisted disabled-plugin preference list forwarded on `app-server` (`turn/start.disabledPluginIds`, or `[]` via `--clear-disabled-plugins`; both flags are `app-server`-only and reject blank/whitespace IDs). Per Codex `app-server` v2 schema (`ThreadResumeResponse`), the server may not currently filter all plugin capabilities based on this list alone — treat it as a persisted preference rather than a guaranteed hard capability isolation boundary.

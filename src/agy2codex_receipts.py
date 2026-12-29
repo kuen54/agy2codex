@@ -8,7 +8,7 @@ import math
 import os
 import stat
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -232,6 +232,7 @@ class ReceiptStore:
                     data = self._write({
                         "schemaVersion": 1, "requestId": request_id, "command": command,
                         "payloadHash": payload_hash, "state": "pending", "phase": "pre_spawn",
+                        "creatorPid": os.getpid(),
                         "jobId": None, "round": None, "runId": None, "turnId": None,
                         "exitCode": None, "response": None, "createdAt": stamp,
                         "updatedAt": stamp, "completedAt": None,
@@ -315,7 +316,9 @@ class ReceiptStore:
         summary: Dict[str, Any] = {
             "removed": [], "preserved": [], "corrupt": [], "errors": [], "dryRun": bool(dry_run),
         }
-        with self._locked():
+        if dry_run and not self.directory.is_dir():
+            return summary
+        with nullcontext() if dry_run else self._locked():
             current = now or common.now_utc()
             if current.tzinfo is None:
                 current = current.replace(tzinfo=timezone.utc)
@@ -328,6 +331,20 @@ class ReceiptStore:
                     continue
                 stamp = common.parse_iso(data["completedAt"] or data["updatedAt"] or data["createdAt"])
                 assert stamp is not None  # Already validated by _read.
+                # While launching there is no job ID for the cleanup snapshot to protect.
+                # A zero-age sweep must not allow a second copy of a live request.
+                pid = data.get("creatorPid")
+                if data["state"] == "pending" and type(pid) is int and pid > 0:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        pass
+                    except (OSError, OverflowError):
+                        summary["preserved"].append(data["requestId"])
+                        continue
+                    else:
+                        summary["preserved"].append(data["requestId"])
+                        continue
                 if data["jobId"] in protected or (current - stamp).total_seconds() < max_age_seconds:
                     summary["preserved"].append(data["requestId"])
                     continue

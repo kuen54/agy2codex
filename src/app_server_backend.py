@@ -2916,6 +2916,8 @@ class NotificationNormalizer:
             if not isinstance(item, dict):
                 return False, None
             self._observe_item(scope_key, item, completed=method == "item/completed")
+            if method == "item/completed" and item.get("type") == "contextCompaction":
+                progress_changed = True
             exec_ev_type = "item.started" if method == "item/started" else "item.completed"
             norm_item = _normalize_v2_item_to_exec(item)
             tool = extract_tool_label_from_v2_item(item)
@@ -5078,6 +5080,7 @@ def run_app_server_round(
     on_control_socket_ready: Optional[
         Callable[[Path, Optional[Dict[str, int]]], None]
     ] = None,
+    on_compaction: Optional[Callable[[int], None]] = None,
 ) -> AppServerRoundResult:
     """Run one complete round against `codex app-server` with live JobControlServer."""
     # Validate inputs upfront before spawning any subprocess or binding sockets
@@ -5183,6 +5186,8 @@ def run_app_server_round(
             return
         lt, ph, tu = normalizer.snapshot_status()
         try:
+            if on_compaction is not None:
+                on_compaction(normalizer.compaction_count)
             on_progress(lt, ph, tu)
         except Exception:
             pass
